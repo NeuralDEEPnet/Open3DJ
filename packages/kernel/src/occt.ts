@@ -1133,8 +1133,8 @@ class OcctAdapter implements Kernel {
       if (sides.length === 0) return precise;
       const out: BBox = { min: [...precise.min] as Vec3, max: [...precise.max] as Vec3 };
       const best = sides.map(({ i, sign }) => (sign > 0 ? reach.max[i]! : -reach.min[i]!));
-      // The precise box is taken to hold the shape, so a side that reaches it is done. It can fall
-      // short itself (0.04 mm on a rotated box with filleted edges), and this never reads past it.
+      // The precise box is taken to hold the shape, so a side that reaches it stops the search. It
+      // can fall short itself (0.04 mm on a rotated box with filleted edges).
       const goal = sides.map(({ i, sign }) => (sign > 0 ? precise.max[i]! : -precise.min[i]!) - pad);
       const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
       for (const f of faces) {
