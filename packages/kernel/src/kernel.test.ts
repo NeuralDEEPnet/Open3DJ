@@ -464,6 +464,51 @@ describe("bounding boxes", () => {
     assert.ok(Math.abs(box.max[2] - crest) < 1e-3, `bbox top ${box.max[2]}, crest ${crest}`);
     assert.ok(Math.abs(box.min[0] - 55) < 1e-6 && Math.abs(box.max[0] - 100) < 1e-6, JSON.stringify(box));
   });
+
+  // Issue #93 follow-up: the trimmed-face box (#94) stopped short on uncut curved solids once
+  // they were rotated or mirrored, by up to 2.4 mm on a 69 mm sphere. A seam edge can pass close
+  // to the extreme without reaching it, the extreme can sit across the seam or next to a pole,
+  // and the loose box of a mirrored torus can fall short of its own surface. These boxes are
+  // exact: centre ± r for a sphere, and for a torus with axis a, R * sqrt(1 - a_i^2) + r along
+  // axis i. The kernel pads every box by the shape tolerance (1e-7 mm), hence 1e-6.
+  test("a rotated or mirrored sphere or torus keeps its exact box", () => {
+    let seed = 93;
+    const next = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const unit = (p: V): V => p.map((x) => x / Math.hypot(...p)) as V;
+    const dot = (p: V, q: V) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    const reflect = (p: V, n: V): V => p.map((x, i) => x - 2 * dot(p, unit(n)) * unit(n)[i]!) as V;
+    // Rodrigues' formula, to follow the torus axis through the rotation.
+    const turn = (p: V, axis: V, deg: number): V => {
+      const d = unit(axis);
+      const [c, s] = [Math.cos((deg * Math.PI) / 180), Math.sin((deg * Math.PI) / 180)];
+      const x: V = [d[1] * p[2] - d[2] * p[1], d[2] * p[0] - d[0] * p[2], d[0] * p[1] - d[1] * p[0]];
+      return p.map((v, i) => v * c + x[i]! * s + d[i]! * dot(d, p) * (1 - c)) as V;
+    };
+    const wrong: string[] = [];
+    for (let n = 0; n < 40; n++) {
+      const torus = n % 2 === 1;
+      const r = 0.5 * 400 ** next();
+      const big = r + 0.5 * 400 ** next();
+      const axis: V = [next() * 2 - 1, next() * 2 - 1, next() * 2 - 1];
+      const deg = next() * 360 - 180;
+      const t: V = [next() * 200 - 100, next() * 200 - 100, next() * 200 - 100];
+      const normal: V = [next() * 2 - 1, next() * 2 - 1, next() * 2 - 1];
+      const mirrored = n % 4 >= 2;
+      let s = k.translate(k.rotate(torus ? k.torus(big, r) : k.sphere(r), deg, { origin: [0, 0, 0], dir: axis }), t);
+      let [centre, a] = [t, turn([0, 0, 1], axis, deg)];
+      if (mirrored) [s, centre, a] = [k.mirror(s, { origin: [0, 0, 0], normal }), reflect(t, normal), reflect(a, normal)];
+      const half = [0, 1, 2].map((i) => (torus ? big * Math.sqrt(Math.max(0, 1 - a[i]! ** 2)) + r : r));
+      const box = k.bbox(s);
+      const off = Math.max(...[0, 1, 2].flatMap((i) => [Math.abs(box.min[i]! - (centre[i]! - half[i]!)), Math.abs(box.max[i]! - (centre[i]! + half[i]!))]));
+      if (off > 1e-6) wrong.push(`${torus ? `torus(${big}, ${r})` : `sphere(${r})`} rotated ${deg} about [${axis}]${mirrored ? `, mirrored in [${normal}]` : ""}: off by ${off}`);
+    }
+    assert.deepEqual(wrong, []);
+  });
 });
 
 describe("continuity", () => {

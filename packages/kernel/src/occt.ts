@@ -1107,9 +1107,10 @@ class OcctAdapter implements Kernel {
   // trims keeps the box of the uncut surface (a sphere cut at y = 5 still reached y = 10). Edges
   // are bounded curves, so their boxes are exact: a side of the precise box that an edge reaches
   // is right. Any other side is the extreme of a face's inside, or of a part of its surface the
-  // face trims away. So sample each face that could reach past the edges there (by its loose
-  // box, which holds the precise one) on a grid inside the face, climb from the best sample, and
-  // keep the precise side when the climb reaches it. A mesh would do too, at ten times the cost.
+  // face trims away. So sample each face that could reach past the edges there (by its own
+  // precise box: the loose box of a rotated or mirrored torus can fall short of its surface) on
+  // a grid inside the face, climb from the best sample, and keep the precise side when the climb
+  // reaches it. A mesh would do too, at ten times the cost.
   #tightBox(shape: ShapeHandle): BBox {
     const mark = this.raw.checkpoint();
     try {
@@ -1132,13 +1133,18 @@ class OcctAdapter implements Kernel {
       if (sides.length === 0) return precise;
       const out: BBox = { min: [...precise.min] as Vec3, max: [...precise.max] as Vec3 };
       const best = sides.map(({ i, sign }) => (sign > 0 ? reach.max[i]! : -reach.min[i]!));
+      // Nothing on the shape passes the precise side, so a side that reaches it is done.
+      const goal = sides.map(({ i, sign }) => (sign > 0 ? precise.max[i]! : -precise.min[i]!) - pad);
       const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
       for (const f of faces) {
-        const loose = box3(this.raw.getBoundingBox(f, { precise: false }));
-        const want = sides.map(({ i, sign }, k) => (sign > 0 ? loose.max[i]! : -loose.min[i]!) > best[k]! + pad);
+        const own = box3(this.raw.getBoundingBox(f, { precise: true }));
+        const want = sides.map(({ i, sign }, k) => best[k]! < goal[k]! && (sign > 0 ? own.max[i]! : -own.min[i]!) > best[k]! + pad);
         if (!want.some(Boolean)) continue;
         const b = this.raw.uvBounds(f);
-        const inside = (u: number, w: number) => this.raw.classifyPointOnFace(f, u, w) !== "out";
+        // Strictly inside. Points on a seam, at a pole or on a cut edge are "on": a climb started
+        // there can stall (the seam clamps it, and a step in u at a pole stands still) or end a
+        // little past a cut edge (5.00009 on a sphere cut at y = 5). The edges' boxes cover them.
+        const inside = (u: number, w: number) => this.raw.classifyPointOnFace(f, u, w) === "in";
         const at = (u: number, w: number) => t3(this.raw.pointOnSurface(f, u, w));
         const n = 12;
         const samples: Array<{ u: number; w: number; p: Vec3 }> = [];
@@ -1152,7 +1158,9 @@ class OcctAdapter implements Kernel {
         sides.forEach(({ i, sign }, k) => {
           if (!want[k]) return;
           let top = samples.reduce<(typeof samples)[number] | undefined>((x, y) => (!x || sign * y.p[i]! > sign * x.p[i]! ? y : x), undefined);
-          if (!top || sign * top.p[i]! <= best[k]!) return;
+          // Climb even when the best sample does not beat the edges: the grid is coarse, and a
+          // seam edge can pass close to the face's extreme without reaching it.
+          if (!top) return;
           // Climb: step to a neighbour that is higher and still inside the face, else halve the step.
           let { u, w } = top;
           let value = sign * top.p[i]!;
