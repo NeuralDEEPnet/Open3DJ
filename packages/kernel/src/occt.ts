@@ -1133,7 +1133,8 @@ class OcctAdapter implements Kernel {
       if (sides.length === 0) return precise;
       const out: BBox = { min: [...precise.min] as Vec3, max: [...precise.max] as Vec3 };
       const best = sides.map(({ i, sign }) => (sign > 0 ? reach.max[i]! : -reach.min[i]!));
-      // Nothing on the shape passes the precise side, so a side that reaches it is done.
+      // The precise box is taken to hold the shape, so a side that reaches it is done. It can fall
+      // short itself (0.04 mm on a rotated box with filleted edges), and this never reads past it.
       const goal = sides.map(({ i, sign }) => (sign > 0 ? precise.max[i]! : -precise.min[i]!) - pad);
       const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
       for (const f of faces) {
@@ -1143,7 +1144,7 @@ class OcctAdapter implements Kernel {
         const b = this.raw.uvBounds(f);
         // Strictly inside. Points on a seam, at a pole or on a cut edge are "on": a climb started
         // there can stall (the seam clamps it, and a step in u at a pole stands still) or end a
-        // little past a cut edge (5.00009 on a sphere cut at y = 5). The edges' boxes cover them.
+        // little past a cut edge (5.000009 on a sphere cut at y = 5). The edges' boxes cover them.
         const inside = (u: number, w: number) => this.raw.classifyPointOnFace(f, u, w) === "in";
         const at = (u: number, w: number) => t3(this.raw.pointOnSurface(f, u, w));
         const n = 12;
