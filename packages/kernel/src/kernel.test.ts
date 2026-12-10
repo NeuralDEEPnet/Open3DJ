@@ -509,6 +509,45 @@ describe("bounding boxes", () => {
     }
     assert.deepEqual(wrong, []);
   });
+
+  // A coil's face winds round its axis once a turn, with a crest on every turn. With 12 samples
+  // over several turns the best sample sat on a lower crest, and a rotated coil read up to 3.76 mm
+  // short. These coils have at most 6 turns, and their box is checked against the kernel's precise
+  // box: a dense sampling of one of them agrees with it within 2e-4 mm. On much longer coils the
+  // precise box can itself fall short (0.065 mm on one of 30 turns).
+  test("a rotated or mirrored coil keeps the box of its whole surface", () => {
+    let seed = 9311;
+    const next = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const wrong: string[] = [];
+    for (let n = 0; n < 16; n++) {
+      const [R, rho] = [5 + next() * 20, 0.5 + next() * 2];
+      const pitch = 2 * rho + 1 + next() * 10;
+      const height = pitch * (1 + next() * 5);
+      const axis: V = [next() * 2 - 1, next() * 2 - 1, next() * 2 - 1];
+      const deg = next() * 360 - 180;
+      const path = k.helix({ origin: [0, 0, 0], dir: [0, 0, 1] }, R, pitch, height);
+      let s = k.rotate(k.sweep(k.wire([k.circleEdge([R, 0, 0], [0, 2 * Math.PI * R, pitch], rho)]), path), deg, { origin: [0, 0, 0], dir: axis });
+      if (n % 3 === 2) s = k.mirror(s, { origin: [0, 0, 0], normal: [next() - 0.5, next() - 0.5, next() - 0.5] });
+      const b = k.raw.getBoundingBox(s, { precise: true });
+      const box = k.bbox(s);
+      const off = Math.max(...[b.xmin - box.min[0], b.ymin - box.min[1], b.zmin - box.min[2], box.max[0] - b.xmax, box.max[1] - b.ymax, box.max[2] - b.zmax].map(Math.abs));
+      if (off > 1e-6) wrong.push(`coil R ${R}, wire ${rho}, pitch ${pitch}, height ${height} rotated ${deg} about [${axis}]: off by ${off}`);
+    }
+    assert.deepEqual(wrong, []);
+  });
+
+  // The steps of the climb halve from the sample spacing, so a climb towards the seam landed on it
+  // and stopped there, short of an extreme just across it.
+  test("the climb crosses a seam to an extreme next to it", () => {
+    const cut = k.cut(k.sphere(10), k.translate(k.box(40, 40, 40), [-20, 3.5, -20]));
+    const box = k.bbox(k.rotate(cut, -6, { origin: [0, 0, 0], dir: [0, 0, 1] }));
+    assert.ok(Math.abs(box.max[0] - 10) < 1e-6, `max x ${box.max[0]}`);
+  });
 });
 
 describe("continuity", () => {

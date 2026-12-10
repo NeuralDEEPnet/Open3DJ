@@ -1134,7 +1134,8 @@ class OcctAdapter implements Kernel {
       const out: BBox = { min: [...precise.min] as Vec3, max: [...precise.max] as Vec3 };
       const best = sides.map(({ i, sign }) => (sign > 0 ? reach.max[i]! : -reach.min[i]!));
       // The precise box is taken to hold the shape, so a side that reaches it stops the search. It
-      // can fall short itself (0.04 mm on a rotated box with filleted edges).
+      // can fall short itself (0.04 mm on a rotated box with filleted edges, 0.065 mm on a coil of
+      // 30 turns); a climb that ends past it keeps its own, higher answer.
       const goal = sides.map(({ i, sign }) => (sign > 0 ? precise.max[i]! : -precise.min[i]!) - pad);
       const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
       for (const f of faces) {
@@ -1147,12 +1148,69 @@ class OcctAdapter implements Kernel {
         // little past a cut edge (5.000009 on a sphere cut at y = 5). The edges' boxes cover them.
         const inside = (u: number, w: number) => this.raw.classifyPointOnFace(f, u, w) === "in";
         const at = (u: number, w: number) => t3(this.raw.pointOnSurface(f, u, w));
-        const n = 12;
+        // 12 samples in a direction that turns at most once, and 24 a turn in one that winds more.
+        // The face of a coil winds round its axis once a turn along the path, with a crest on every
+        // turn, and the crests differ by little: with 12 samples over several turns the best one
+        // can sit on a lower crest, where the climb stops (3.76 mm short on a rotated coil). The
+        // turns are counted on the face's middle isolines, as the angle their chords turn through:
+        // a sphere's equator is 1 turn and a meridian half a turn, so a sphere keeps 12 by 12.
+        // This narrows the gap but does not close it: when two crests differ by less than the
+        // sampling can miss, the best sample can still sit on the lower one (0.105 mm short on a coil
+        // of 2.15 turns). Only the middle isolines are read, so waves that cross them on a node
+        // line are not counted.
+        const turns = (along: "u" | "v") => {
+          const m = 64;
+          const pts: Vec3[] = [];
+          for (let j = 0; j <= m; j++) {
+            const t = j / m;
+            pts.push(along === "u" ? at(b.uMin + t * (b.uMax - b.uMin), (b.vMin + b.vMax) / 2) : at((b.uMin + b.uMax) / 2, b.vMin + t * (b.vMax - b.vMin)));
+          }
+          let angle = 0;
+          let last: Vec3 | undefined;
+          for (let j = 1; j <= m; j++) {
+            const c: Vec3 = [pts[j]![0] - pts[j - 1]![0], pts[j]![1] - pts[j - 1]![1], pts[j]![2] - pts[j - 1]![2]];
+            const len = Math.hypot(...c);
+            if (len <= pad) continue;
+            if (last) angle += Math.acos(Math.max(-1, Math.min(1, (last[0] * c[0] + last[1] * c[1] + last[2] * c[2]) / len)));
+            last = [c[0] / len, c[1] / len, c[2] / len];
+          }
+          return angle / (2 * Math.PI);
+        };
+        // A whole turn sampled by 64 chords turns through 63/64 of a turn, hence the 0.1. At most
+        // 10 turns are sampled this way (240 samples), so a longer coil gets fewer samples a turn
+        // (0.599 mm short on one of 30 turns). Past about 32 turns the 64 chords alias and can
+        // count no turns at all.
+        const count = (t: number) => (t <= 1.1 ? 12 : 24 * Math.min(10, Math.ceil(t - 0.1)));
+        const nu = count(turns("u"));
+        const nv = count(turns("v"));
+        // A direction is closed when its two ends meet, as round a sphere, a torus or a coil's
+        // wire: the seam. The climb then steps across the seam instead of stopping at it, so an
+        // extreme just across the seam from the best sample is reached (the cut sphere in "the
+        // climb crosses a seam" read 9.945 instead of 10).
+        const meets = (along: "u" | "v") =>
+          [0.25, 0.5, 0.75].every((t) => {
+            const [p, q] = along === "u"
+              ? [at(b.uMin, b.vMin + t * (b.vMax - b.vMin)), at(b.uMax, b.vMin + t * (b.vMax - b.vMin))]
+              : [at(b.uMin + t * (b.uMax - b.uMin), b.vMin), at(b.uMin + t * (b.uMax - b.uMin), b.vMax)];
+            return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) <= pad;
+          });
+        const closedU = meets("u");
+        const closedV = meets("v");
+        // The steps halve from the sample spacing, so a climb towards the seam lands on it exactly
+        // and would stop there: a step that reaches the seam goes at least a millionth of the
+        // range past it. The test comes before the wrap, so a step that rounds to just past the
+        // seam cannot land a few ulps from it, where the classifier says "on".
+        const wrap = (x: number, step: number, lo: number, hi: number) => {
+          const span = hi - lo;
+          if (step > 0 && x >= hi - 1e-12 * span) return lo + Math.max(x - hi, 1e-6 * span);
+          if (step < 0 && x <= lo + 1e-12 * span) return hi - Math.max(lo - x, 1e-6 * span);
+          return x;
+        };
         const samples: Array<{ u: number; w: number; p: Vec3 }> = [];
-        for (let a = 0; a <= n; a++) {
-          for (let c = 0; c <= n; c++) {
-            const u = b.uMin + (a / n) * (b.uMax - b.uMin);
-            const w = b.vMin + (c / n) * (b.vMax - b.vMin);
+        for (let a = 0; a <= nu; a++) {
+          for (let c = 0; c <= nv; c++) {
+            const u = b.uMin + (a / nu) * (b.uMax - b.uMin);
+            const w = b.vMin + (c / nv) * (b.vMax - b.vMin);
             if (inside(u, w)) samples.push({ u, w, p: at(u, w) });
           }
         }
@@ -1165,15 +1223,15 @@ class OcctAdapter implements Kernel {
           // Climb: step to a neighbour that is higher and still inside the face, else halve the step.
           let { u, w } = top;
           let value = sign * top.p[i]!;
-          let du = (b.uMax - b.uMin) / n;
-          let dv = (b.vMax - b.vMin) / n;
-          const clampU = (x: number) => Math.min(b.uMax, Math.max(b.uMin, x));
-          const clampV = (x: number) => Math.min(b.vMax, Math.max(b.vMin, x));
+          let du = (b.uMax - b.uMin) / nu;
+          let dv = (b.vMax - b.vMin) / nv;
+          const clampU = (x: number, step: number) => (closedU ? wrap(x, step, b.uMin, b.uMax) : Math.min(b.uMax, Math.max(b.uMin, x)));
+          const clampV = (x: number, step: number) => (closedV ? wrap(x, step, b.vMin, b.vMax) : Math.min(b.vMax, Math.max(b.vMin, x)));
           for (let it = 0; it < 400 && (du > 1e-13 * (b.uMax - b.uMin) || dv > 1e-13 * (b.vMax - b.vMin)); it++) {
             let moved = false;
             for (const [x, y] of [[du, 0], [-du, 0], [0, dv], [0, -dv], [du, dv], [du, -dv], [-du, dv], [-du, -dv]] as const) {
-              const uu = clampU(u + x);
-              const ww = clampV(w + y);
+              const uu = clampU(u + x, x);
+              const ww = clampV(w + y, y);
               const val = sign * at(uu, ww)[i]!;
               if (val > value && inside(uu, ww)) {
                 [u, w, value] = [uu, ww, val];
