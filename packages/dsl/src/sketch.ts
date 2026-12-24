@@ -8,7 +8,22 @@ import type { Kernel, KernelAdapter, ShapeHandle } from "@open3dj/kernel";
 import * as B from "brepjs";
 import type { Drawing } from "brepjs";
 import { DslError, badArgument, notImplemented } from "./errors.ts";
-import type { SketchEntry } from "./state.ts";
+import { cross, dot, length, mul, normalize, quaternionFromBasis, sub } from "./math.ts";
+import type { CurveEntry, SketchEntry } from "./state.ts";
+import type { Transform } from "@open3dj/schemas";
+
+/** Where a profile drawn in XY goes at a path's start: +Z along the path, +Y towards up. */
+export function profileFrame(start: Vec3, dir: Vec3, up: Vec3): Transform {
+  const z = normalize(dir);
+  let y = sub(up, mul(z, dot(up, z)));
+  if (length(y) < 1e-9) {
+    // The path starts along up: fall back to +Y (or +X when the path runs along Y).
+    const alt: Vec3 = Math.abs(z[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    y = sub(alt, mul(z, dot(alt, z)));
+  }
+  y = normalize(y);
+  return { t: start, q: quaternionFromBasis(cross(y, z), y, z) };
+}
 
 /** brepjs results are { ok, value } or { ok: false, error }. */
 function unwrap<T>(op: string, r: unknown): T {
@@ -102,6 +117,62 @@ export class Sketches {
     const face = rx >= ry ? flat : this.kernel.rotate(flat, 90);
     const drawing = rx >= ry ? B.drawEllipse(major, minor) : B.drawEllipse(major, minor).rotate(90, [0, 0]);
     return { kind: "sketch", drawing, face, exactFace: true };
+  }
+
+  /**
+   * A profile through points: a cubic B-spline through every point (#78). Closed, it is
+   * periodic and smooth all round. Open, a straight line runs from the last point back to the
+   * first, unless the last point repeats the first, which closes the curve with a corner there.
+   * The face is exact and has no drawing, so offset, booleans and corner edits work on it as on
+   * any kernel profile.
+   */
+  spline(points: [number, number][], options: { closed: boolean; tangents?: [[number, number], [number, number]] }): SketchEntry {
+    const { closed, tangents } = options;
+    if (closed && tangents) throw badArgument("spline2d tangents need an open spline: a closed spline has no ends", "Remove tangents, or drop closed: true.");
+    // The kernel refuses points closer than this; repeated points in a row are dropped, as polygon does.
+    const SAME = 1e-6;
+    const clean: [number, number][] = [];
+    for (const p of points) {
+      const q = clean.at(-1);
+      if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) >= SAME) clean.push(p);
+    }
+    const first = clean[0];
+    const last = clean.at(-1);
+    const loops = clean.length > 1 && first !== undefined && last !== undefined && Math.hypot(first[0] - last[0], first[1] - last[1]) < SAME;
+    if (closed && loops) clean.pop();
+    const distinct = loops && !closed ? clean.length - 1 : clean.length;
+    const needed = tangents ? 2 : 3;
+    if (distinct < needed) throw badArgument(`spline2d needs at least ${needed} distinct points${tangents ? " with tangents" : ""}, got ${distinct}`, "Give 3 or more points, or 2 points with tangents.");
+    const p3 = clean.map(([x, y]): Vec3 => [x, y, 0]);
+    const curve = this.kernel.splineEdge(p3, tangents ? { startTangent: [tangents[0][0], tangents[0][1], 0], endTangent: [tangents[1][0], tangents[1][1], 0] } : { periodic: closed });
+    const edges = closed || loops ? [curve] : [curve, this.kernel.lineEdge(p3.at(-1)!, p3[0]!)];
+    const face = this.kernel.face(this.kernel.wire(edges));
+    if (!this.kernel.isValid(face)) {
+      throw badArgument("spline2d: the outline crosses itself", "Move or reorder the points so that the curve, and the closing line of an open spline, do not cross.");
+    }
+    return { kind: "sketch", face };
+  }
+
+  /**
+   * Sweep the profile along a curve (#78). The profile is put across the path's start: the
+   * sketch origin on the start point, sketch +Z along the path, sketch +Y towards up (or +Y
+   * when the path starts along up), so a path that starts up +Z keeps the profile as drawn.
+   * Each hole is swept too and cut away, so a ring sweeps into a tube.
+   */
+  sweep(s: SketchEntry, path: CurveEntry, o: { orient: "fixed" | "frenet" | "up" | "guide"; up: Vec3; corners: "right" | "round"; guide?: ShapeHandle }): ShapeHandle {
+    this.#needRaw("sweep");
+    const frame = profileFrame(path.start, path.dir, o.up);
+    const options = { orient: o.orient, up: o.up, corners: o.corners, ...(o.guide !== undefined ? { guide: o.guide } : {}) };
+    const along = (wire: ShapeHandle) => this.kernel.sweep(this.kernel.place(wire, frame), path.wire, options);
+    const face = this.face(s);
+    const faces = this.kernel.shapeType(face) === "face" ? [face] : this.kernel.subShapes(face, "face");
+    const solids = faces.map((f) => {
+      const outer = this.raw!.outerWire(f) as ShapeHandle;
+      const holes = this.kernel.subShapes(f, "wire").filter((w) => !this.kernel.isSame(w, outer));
+      const body = along(outer);
+      return holes.length ? this.kernel.cutAll(body, holes.map(along)) : body;
+    });
+    return this.kernel.fuseAll(solids);
   }
 
   // ---- transforms ---------------------------------------------------------------------

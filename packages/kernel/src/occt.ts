@@ -12,9 +12,9 @@ import { OcctKernel } from "occt-wasm";
 import type { BoundingBox, OcctModuleFactory, Vec3 as OcctVec3, XCAFDocument } from "occt-wasm";
 import type { BBox, Transform, Vec3 } from "@open3dj/schemas";
 import type {
-  Axis, EdgeInfo, FaceInfo, KernelAdapter, KernelStats, KernelVersions, Label, MeshData, MultiviewOptions,
-  Plane, ShapeCounts, ShapeHandle, ShapeKind, ShapeMeasure, SubShapeKind, TessellateOptions, XcafDocument,
-  XcafLabelInfo, XcafLocation,
+  Axis, ContinuityTable, ContinuityTolerances, CurvatureTable, CurvePoint, EdgeContinuity, EdgeInfo, FaceCurvature, FaceInfo, KernelAdapter, KernelStats, KernelVersions, Label, MeshData, MultiviewOptions,
+  NurbsCurve, Plane, ShapeCounts, ShapeHandle, ShapeKind, ShapeMeasure, SplineOptions, SubShapeKind, SweepOptions,
+  TessellateOptions, XcafDocument, XcafLabelInfo, XcafLocation,
 } from "./adapter.ts";
 import { KernelError, toKernelError } from "./errors.ts";
 import { isUnitQuaternion, matrixFromTransform } from "./transform.ts";
@@ -113,6 +113,55 @@ function finite(op: string, ...xs: number[]): void {
   for (const x of xs) {
     if (typeof x !== "number" || !Number.isFinite(x)) throw new KernelError("BAD_ARGUMENT", op, `${op}: arguments must be finite numbers`);
   }
+}
+/** Consecutive spline points must be at least this far apart (mm): OCCT fails, with an empty message, at 1e-7. */
+const MIN_POINT_GAP = 1e-6;
+/** The highest Bezier and B-spline degree OCCT accepts. */
+const MAX_DEGREE = 25;
+/** occt-wasm's SweepMode and TransitionMode values (Auxiliary is 3). */
+const SWEEP_MODES: Readonly<Record<string, number>> = { fixed: 0, frenet: 1, up: 2, guide: 3 };
+const SWEEP_CORNERS: Readonly<Record<string, number>> = { right: 1, round: 2 };
+/** A name in occt-wasm's CurvatureData, whatever it holds (see #curvatureSlots). */
+type CurvatureSlot = "min" | "max" | "gaussian" | "mean";
+/** Default continuity tolerances: 1 um gap, 0.1 degree, and a curvature jump of 1e-5 /mm or 1%. */
+const CONTINUITY_TOLERANCES: ContinuityTolerances = { gap: 1e-3, angle: 0.1, curvature: 1e-5, relative: 0.01 };
+const normalized = (a: Vec3): Vec3 => {
+  const n = Math.hypot(...a);
+  return n > 0 ? [a[0] / n, a[1] / n, a[2] / n] : a;
+};
+/** The angle between two directions in degrees, accurate for tiny angles. */
+const angleBetween = (a: Vec3, b: Vec3): number => (Math.atan2(Math.hypot(...cross(a, b)), a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) * 180) / Math.PI;
+/** Samples for the sweep overlap check: along the whole path, and per profile edge. */
+const PATH_SAMPLES = 512;
+const PROFILE_SAMPLES = 64;
+
+/** The radius of the circle through three points; Infinity when they lie on a line. */
+function circumradius(a: Vec3, b: Vec3, c: Vec3): number {
+  const ab = gap(a, b), bc = gap(b, c), ca = gap(c, a);
+  const area2 = Math.hypot(...cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]));
+  return area2 < 1e-12 * ab * ca ? Infinity : (ab * bc * ca) / (2 * area2);
+}
+
+const withArticle = (word: string): string => `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`;
+const gap = (a: Vec3, b: Vec3): number => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+function point(op: string, p: Vec3, i: number): void {
+  if (!Array.isArray(p) || p.length !== 3) throw new KernelError("BAD_ARGUMENT", op, `${op}: point ${i + 1} must be [x, y, z]`);
+  finite(op, ...p);
+}
+/** At least min points, each [x, y, z] and finite, with no two in a row closer than MIN_POINT_GAP. */
+function pointList(op: string, points: Vec3[], min: number): void {
+  if (!Array.isArray(points) || points.length < min) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs at least ${min} points, got ${Array.isArray(points) ? points.length : 0}`);
+  points.forEach((p, i) => point(op, p, i));
+  for (let i = 1; i < points.length; i++) {
+    if (gap(points[i - 1]!, points[i]!) < MIN_POINT_GAP) throw new KernelError("BAD_ARGUMENT", op, `${op}: points ${i} and ${i + 1} coincide (closer than ${MIN_POINT_GAP} mm)`);
+  }
+}
+function direction(op: string, name: string, d: Vec3): void {
+  if (!Array.isArray(d) || d.length !== 3) throw new KernelError("BAD_ARGUMENT", op, `${op}: ${name} must be [x, y, z]`);
+  finite(op, ...d);
+  if (Math.hypot(...d) === 0) throw new KernelError("BAD_ARGUMENT", op, `${op}: ${name} must not be zero`);
 }
 function positive(op: string, ...xs: number[]): void {
   finite(op, ...xs);
@@ -273,11 +322,557 @@ class OcctAdapter implements Kernel {
     finite("revolve", angleDeg);
     return this.#checked("revolve", () => this.raw.revolve(profile, { point: v(axis.origin), direction: v(axis.dir) }, angleDeg * DEG) as ShapeHandle);
   }
-  loft(wires: ShapeHandle[], options: { solid?: boolean; ruled?: boolean } = {}): ShapeHandle {
-    if (wires.length < 2) throw new KernelError("BAD_ARGUMENT", "loft", "loft: needs at least 2 wires");
+  loft(wires: ShapeHandle[], options: { solid?: boolean; ruled?: boolean; start?: Vec3; end?: Vec3 } = {}): ShapeHandle {
+    const { start, end } = options;
+    const tips = start !== undefined || end !== undefined;
+    if (wires.length < (tips ? 1 : 2)) throw new KernelError("BAD_ARGUMENT", "loft", "loft: needs at least 2 wires, or a wire and a start or end point");
+    if (start !== undefined) point("loft", start, 0);
+    if (end !== undefined) point("loft", end, 1);
     const solid = options.solid ?? true;
-    const make = () => this.raw.loft(wires, solid, options.ruled ?? false) as ShapeHandle;
+    const ruled = options.ruled ?? false;
+    if (solid) {
+      wires.forEach((w, i) => {
+        if (!this.#isClosedWire(w)) throw new KernelError("BAD_ARGUMENT", "loft", `loft: section ${i + 1} is not closed; a solid loft needs closed outlines`, { hint: "Close each section, for example spline3d(points, { closed: true }) or a placed sketch." });
+      });
+    }
+    const make = tips
+      ? () => this.raw.loftWithVertices(wires, solid, ruled, (start ? this.vertex(start) : 0) as ShapeHandle, (end ? this.vertex(end) : 0) as ShapeHandle) as ShapeHandle
+      : () => this.raw.loft(wires, solid, ruled) as ShapeHandle;
     return solid ? this.#checked("loft", make) : this.#call("loft", make);
+  }
+
+  // A wire is closed when every end of every edge meets an end of another edge (or the one
+  // edge closes on itself).
+  #isClosedWire(wire: ShapeHandle): boolean {
+    const mark = this.raw.checkpoint();
+    try {
+      const edges = this.raw.getSubShapes(wire, "edge") as ShapeHandle[];
+      if (edges.length === 1) return this.raw.curveIsClosed(edges[0]!);
+      const ends = edges.flatMap((e, i) => [0, 1].map((t) => ({ i, p: this.curveAt(e, t).point })));
+      return ends.every((a) => ends.some((b) => b.i !== a.i && gap(a.p, b.p) < 1e-6));
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+
+  // ---- free-form curves ------------------------------------------------------------------
+  // OCCT fails on several of these inputs with an empty message, so they are refused here
+  // with one that says what to change.
+  splineEdge(points: Vec3[], options: SplineOptions = {}): ShapeHandle {
+    const op = "splineEdge";
+    const periodic = options.periodic ?? false;
+    pointList(op, points, 2);
+    if (periodic && points.length < 3) throw new KernelError("BAD_ARGUMENT", op, `${op}: a periodic spline needs at least 3 points, got ${points.length}`);
+    if (periodic && gap(points[0]!, points.at(-1)!) < MIN_POINT_GAP) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: a periodic spline closes itself; do not repeat the first point at the end`);
+    }
+    const { startTangent: start, endTangent: end } = options;
+    if ((start === undefined) !== (end === undefined)) throw new KernelError("BAD_ARGUMENT", op, `${op}: give both startTangent and endTangent, or neither`);
+    if (start && end) {
+      if (periodic) throw new KernelError("BAD_ARGUMENT", op, `${op}: startTangent and endTangent cannot be used here, because a periodic spline has no ends`);
+      direction(op, "startTangent", start);
+      direction(op, "endTangent", end);
+      return this.#call(op, () => this.raw.interpolatePointsWithTangents(points.map(v), v(start), v(end)) as ShapeHandle);
+    }
+    return this.#call(op, () => this.raw.interpolatePoints(points.map(v), periodic) as ShapeHandle);
+  }
+  approximateEdge(points: Vec3[], tolerance = 1e-3): ShapeHandle {
+    const op = "approximateEdge";
+    pointList(op, points, 2);
+    if (typeof tolerance !== "number" || !Number.isFinite(tolerance) || tolerance <= 0) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: tolerance must be a finite number greater than 0, got ${tolerance}`);
+    }
+    return this.#call(op, () => this.raw.approximatePoints(points.map(v), tolerance) as ShapeHandle);
+  }
+  bezierEdge(poles: Vec3[]): ShapeHandle {
+    const op = "bezierEdge";
+    pointList(op, poles, 2);
+    if (poles.length > MAX_DEGREE + 1) throw new KernelError("BAD_ARGUMENT", op, `${op}: at most ${MAX_DEGREE + 1} poles (degree ${MAX_DEGREE}), got ${poles.length}`);
+    return this.#call(op, () => this.raw.makeBezierEdge(poles.map(v)) as ShapeHandle);
+  }
+  nurbsEdge(curve: NurbsCurve): ShapeHandle {
+    const op = "nurbsEdge";
+    const { degree, poles, weights, knots, multiplicities } = curve;
+    const periodic = curve.periodic ?? false;
+    if (!Number.isInteger(degree) || degree < 1 || degree > MAX_DEGREE) throw new KernelError("BAD_ARGUMENT", op, `${op}: degree must be a whole number from 1 to ${MAX_DEGREE}, got ${degree}`);
+    if (!Array.isArray(poles) || poles.length < 2) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs at least 2 poles`);
+    poles.forEach((p, i) => point(op, p, i));
+    if (!Array.isArray(knots) || knots.length < 2) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs at least 2 knots`);
+    finite(op, ...knots);
+    for (let i = 1; i < knots.length; i++) {
+      if (!(knots[i]! > knots[i - 1]!)) throw new KernelError("BAD_ARGUMENT", op, `${op}: knots must increase strictly; knot ${i + 1} (${knots[i]}) follows ${knots[i - 1]}`);
+    }
+    if (!Array.isArray(multiplicities) || multiplicities.length !== knots.length || !multiplicities.every((m) => Number.isInteger(m) && m >= 1)) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: give one whole multiplicity of at least 1 per knot`);
+    }
+    if (weights !== undefined && (!Array.isArray(weights) || weights.length !== poles.length || !weights.every((w) => typeof w === "number" && Number.isFinite(w) && w > 0))) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: weights must be one positive number per pole (${poles.length}), or left out`);
+    }
+    const sum = multiplicities.reduce((a, b) => a + b, 0);
+    if (!periodic && sum !== poles.length + degree + 1) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: the multiplicities add up to ${sum}, but degree ${degree} on ${poles.length} poles needs poles + degree + 1 = ${poles.length + degree + 1}`);
+    }
+    return this.#call(op, () => this.raw.makeBSplineEdge(poles.flat(), weights ?? [], knots, multiplicities, degree, periodic) as ShapeHandle);
+  }
+  tangentArc(start: Vec3, tangent: Vec3, end: Vec3): ShapeHandle {
+    const op = "tangentArc";
+    point(op, start, 0);
+    point(op, end, 1);
+    direction(op, "tangent", tangent);
+    const d: Vec3 = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    if (Math.hypot(...d) < MIN_POINT_GAP) throw new KernelError("BAD_ARGUMENT", op, `${op}: end must differ from start`);
+    const c = cross(tangent, d);
+    if (Math.hypot(...c) <= 1e-12 * Math.hypot(...tangent) * Math.hypot(...d)) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: end lies on the tangent line through start, so no arc fits; use a line edge`);
+    }
+    return this.#call(op, () => this.raw.makeTangentArc(v(start), v(tangent), v(end)) as ShapeHandle);
+  }
+  helix(axis: Axis, radius: number, pitch: number, height: number, options: { leftHanded?: boolean } = {}): ShapeHandle {
+    const op = "helix";
+    positive(op, radius, pitch, height);
+    finite(op, ...axis.origin);
+    direction(op, "the axis direction", axis.dir);
+    return this.#call(op, () => this.raw.makeHelixWireHanded(v(axis.origin), v(axis.dir), pitch, height, radius, options.leftHanded ?? false) as ShapeHandle);
+  }
+  curveAt(edge: ShapeHandle, t: number): CurvePoint {
+    const op = "curveAt";
+    finite(op, t);
+    if (t < 0 || t > 1) throw new KernelError("BAD_ARGUMENT", op, `${op}: t must be between 0 and 1, got ${t}`);
+    this.#mustBe(op, edge, "edge");
+    return this.#call(op, () => {
+      const { first, last } = this.raw.curveParameters(edge);
+      const param = first + t * (last - first);
+      const tangent = t3(this.raw.curveTangent(edge, param));
+      const n = Math.hypot(...tangent);
+      return { point: t3(this.raw.curvePointAtParam(edge, param)), tangent: n > 0 ? [tangent[0] / n, tangent[1] / n, tangent[2] / n] : tangent };
+    });
+  }
+  length(shape: ShapeHandle): number {
+    this.#mustBe("length", shape, "edge", "wire");
+    return this.#call("length", () => this.raw.getLength(shape));
+  }
+  nurbs(edge: ShapeHandle): NurbsCurve {
+    const op = "nurbs";
+    this.#mustBe(op, edge, "edge");
+    const kind = this.#call(op, () => this.raw.curveType(edge));
+    if (kind !== "bspline" && kind !== "bezier") throw new KernelError("BAD_ARGUMENT", op, `${op}: the edge is a ${kind}; nurbs() needs a bspline or bezier edge`);
+    return this.#call(op, () => {
+      const d = this.raw.getNurbsCurveData(edge);
+      const poles: Vec3[] = [];
+      for (let i = 0; i < d.poles.length; i += 3) poles.push([d.poles[i]!, d.poles[i + 1]!, d.poles[i + 2]!]);
+      const curve: NurbsCurve = { degree: d.degree, poles, knots: [...d.knots], multiplicities: [...d.multiplicities], periodic: d.periodic };
+      if (d.rational) curve.weights = [...d.weights];
+      return curve;
+    });
+  }
+
+  sweep(profile: ShapeHandle, path: ShapeHandle, options: SweepOptions = {}): ShapeHandle {
+    const op = "sweep";
+    const orient = options.orient ?? "fixed";
+    const mode = SWEEP_MODES[orient];
+    if (mode === undefined) throw new KernelError("BAD_ARGUMENT", op, `${op}: orient must be fixed, frenet, up or guide, got ${String(orient)}`);
+    const transitionMode = SWEEP_CORNERS[options.corners ?? "right"];
+    if (transitionMode === undefined) throw new KernelError("BAD_ARGUMENT", op, `${op}: corners must be right or round, got ${String(options.corners)}`);
+    const up = options.up ?? [0, 0, 1];
+    if (orient === "up") direction(op, "up", up);
+    if (orient === "guide" && options.guide === undefined) throw new KernelError("BAD_ARGUMENT", op, `${op}: orient "guide" needs a guide wire`);
+    const section = this.#asWire(op, "the profile", profile);
+    const spine = this.#asWire(op, "the path", path);
+    const guide = orient === "guide" ? this.#asWire(op, "the guide", options.guide!) : undefined;
+    this.#sweepClearance(section, spine);
+    const result = this.#checked(op, () => this.raw.sweepAdvanced(section, spine, {
+      mode,
+      up: v(up),
+      ...(guide !== undefined ? { auxSpine: guide, curvilinearEquivalence: false } : {}),
+      transitionMode,
+    }) as ShapeHandle);
+    if (this.raw.getShapeType(result) !== "solid") {
+      throw new KernelError("NOT_A_SOLID", op, `${op}: the result is a ${this.raw.getShapeType(result)}, not a solid; the profile must be a closed outline`, { hint: "Close the profile, or sweep a face's outline." });
+    }
+    return result;
+  }
+
+  // OCCT's validity check passes a sweep that overlaps itself, and its volume then counts the
+  // overlap twice. A tube is free of overlap when its profile's reach from the path stays under
+  // the path's tightest bend radius, and where the path comes back near itself it keeps more
+  // than twice the reach away. Both are measured on samples, and either failure is refused.
+  #sweepClearance(section: ShapeHandle, spine: ShapeHandle): void {
+    const op = "sweep";
+    const mark = this.raw.checkpoint();
+    try {
+      const runs = this.#pathRuns(spine);
+      const start = runs[0]![0]!;
+      let reach = 0;
+      for (const e of this.raw.getSubShapes(section, "edge") as ShapeHandle[]) {
+        for (let i = 0; i <= PROFILE_SAMPLES; i++) reach = Math.max(reach, gap(this.curveAt(e, i / PROFILE_SAMPLES).point, start));
+      }
+      // Local: the circle through three samples in a row on one edge (a sharp corner between
+      // edges is mitred or rounded, not bent).
+      let bend = { radius: Infinity, at: start };
+      for (const run of runs) {
+        for (let i = 1; i + 1 < run.length; i++) {
+          const radius = circumradius(run[i - 1]!, run[i]!, run[i + 1]!);
+          if (radius < bend.radius) bend = { radius, at: run[i]! };
+        }
+      }
+      const where = (p: Vec3) => `(${p.map((x) => x.toFixed(1)).join(", ")})`;
+      if (reach >= bend.radius) {
+        throw new KernelError("INVALID_RESULT", op, `${op}: the path bends to a radius of ${bend.radius.toFixed(2)} mm at ${where(bend.at)}, but the profile reaches ${reach.toFixed(2)} mm from it: the solid would fold over on itself`);
+      }
+      // Global: samples farther apart along the path than a half turn at the reach must stay
+      // more than twice the reach apart.
+      const points = runs.flatMap((run, r) => (r === 0 ? run : run.slice(1)));
+      const along = [0];
+      for (let i = 1; i < points.length; i++) along.push(along[i - 1]! + gap(points[i - 1]!, points[i]!));
+      const total = along.at(-1)!;
+      const closed = gap(points[0]!, points.at(-1)!) < 1e-6 * Math.max(1, total);
+      let near = { distance: Infinity, at: start };
+      for (let i = 0; i < points.length; i++) {
+        for (let j = i + 1; j < points.length; j++) {
+          const apart = along[j]! - along[i]!;
+          if ((closed ? Math.min(apart, total - apart) : apart) <= Math.PI * reach) continue;
+          const d = gap(points[i]!, points[j]!);
+          if (d < near.distance) near = { distance: d, at: points[i]! };
+        }
+      }
+      if (near.distance <= 2 * reach * (1 + 1e-9)) {
+        throw new KernelError("INVALID_RESULT", op, `${op}: the path comes back within ${near.distance.toFixed(2)} mm of itself near ${where(near.at)}, but the profile reaches ${reach.toFixed(2)} mm on each side: the solid would overlap itself`);
+      }
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+
+  // Samples along a path wire, one run per edge, each run turned to continue the one before.
+  #pathRuns(spine: ShapeHandle): Vec3[][] {
+    const edges = this.raw.getSubShapes(spine, "edge") as ShapeHandle[];
+    const lengths = edges.map((e) => this.raw.curveLength(e));
+    const total = lengths.reduce((a, b) => a + b, 0);
+    const runs = edges.map((e, k) => {
+      const n = Math.max(16, Math.ceil((PATH_SAMPLES * lengths[k]!) / total));
+      return Array.from({ length: n + 1 }, (_, i) => this.curveAt(e, i / n).point);
+    });
+    for (let k = 0; k < runs.length; k++) {
+      const run = runs[k]!;
+      if (k === 0) {
+        const next = runs[1];
+        if (next && Math.min(gap(run[0]!, next[0]!), gap(run[0]!, next.at(-1)!)) < Math.min(gap(run.at(-1)!, next[0]!), gap(run.at(-1)!, next.at(-1)!))) run.reverse();
+      } else if (gap(run.at(-1)!, runs[k - 1]!.at(-1)!) < gap(run[0]!, runs[k - 1]!.at(-1)!)) {
+        run.reverse();
+      }
+    }
+    return runs;
+  }
+
+  // ---- free-form surfaces ------------------------------------------------------------------
+  surfaceGrid(rows: Vec3[][]): ShapeHandle {
+    const op = "surfaceGrid";
+    if (!Array.isArray(rows) || rows.length < 2) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs at least 2 rows of points`);
+    const cols = Array.isArray(rows[0]) ? rows[0].length : 0;
+    if (cols < 2 || !rows.every((r) => Array.isArray(r) && r.length === cols)) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: needs every row the same length, with at least 2 points`);
+    }
+    rows.forEach((r, i) => r.forEach((p, j) => point(op, p, i * cols + j)));
+    return this.#call(op, () => this.raw.bsplineSurface(rows.flat().map(v), rows.length, cols) as ShapeHandle);
+  }
+  fill(wire: ShapeHandle): ShapeHandle {
+    const op = "fill";
+    const w = this.#asWire(op, "the boundary", wire);
+    if (!this.#isClosedWire(w)) throw new KernelError("BAD_ARGUMENT", op, `${op}: the boundary is not closed`, { hint: "Fill a closed curve, for example spline3d(points, { closed: true })." });
+    // A flat boundary gets an exact planar face; OCCT's plate filling takes about 0.4 s even for a square.
+    if (this.#isPlanarWire(w)) return this.#call(op, () => this.raw.makeFace(w) as ShapeHandle);
+    return this.#call(op, () => this.raw.makeNonPlanarFace(w) as ShapeHandle);
+  }
+
+  // Samples of the wire lie on one plane (Newell's normal), within 1e-7 of the wire's size.
+  #isPlanarWire(wire: ShapeHandle): boolean {
+    const mark = this.raw.checkpoint();
+    try {
+      const pts = (this.raw.getSubShapes(wire, "edge") as ShapeHandle[]).flatMap((e) => Array.from({ length: 16 }, (_, i) => this.curveAt(e, i / 16).point));
+      const n: Vec3 = [0, 0, 0];
+      pts.forEach((p, i) => {
+        const q = pts[(i + 1) % pts.length]!;
+        n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+        n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+        n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+      });
+      const len = Math.hypot(...n);
+      if (len === 0) return false;
+      const c = pts.reduce<Vec3>((a, p) => [a[0] + p[0] / pts.length, a[1] + p[1] / pts.length, a[2] + p[2] / pts.length], [0, 0, 0]);
+      const size = Math.max(...pts.map((p) => gap(p, c)));
+      return pts.every((p) => Math.abs(((p[0] - c[0]) * n[0] + (p[1] - c[1]) * n[1] + (p[2] - c[2]) * n[2]) / len) <= 1e-7 * Math.max(1, size));
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+  sew(faces: ShapeHandle[], tolerance = 1e-6): ShapeHandle {
+    const op = "sew";
+    if (!Array.isArray(faces) || faces.length === 0) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs at least one face`);
+    positive(op, tolerance);
+    const shell = this.#call(op, () => this.raw.sew(faces, tolerance) as ShapeHandle);
+    const type = this.raw.getShapeType(shell);
+    if (type !== "shell") throw new KernelError("BAD_ARGUMENT", op, `${op}: the faces do not join into one piece (sewing gave ${withArticle(type)})`, { hint: "Make neighbouring faces share their edges exactly." });
+    const open = this.#openEdges(shell);
+    if (open.length) {
+      const at = this.curveAt(open[0]!, 0.5).point.map((x) => x.toFixed(1)).join(", ");
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: the faces leave ${open.length} open edges (one near (${at})), so they do not close a volume`, { hint: "Add the missing faces, or make neighbouring faces meet edge to edge." });
+    }
+    return this.#checked(op, () => {
+      const solid = this.raw.makeSolid(shell) as ShapeHandle;
+      // OCCT can build the solid inside out (negative volume) and still call it valid.
+      return this.raw.getVolume(solid) < 0 ? (this.raw.reverseShape(solid) as ShapeHandle) : solid;
+    });
+  }
+  thicken(surface: ShapeHandle, thickness: number): ShapeHandle {
+    const op = "thicken";
+    finite(op, thickness);
+    if (thickness === 0) throw new KernelError("BAD_ARGUMENT", op, `${op}: the thickness must not be 0`);
+    this.#mustBe(op, surface, "face", "shell");
+    return this.#checked(op, () => this.raw.thicken(surface, thickness, 1e-6) as ShapeHandle);
+  }
+
+  // ---- surface quality ---------------------------------------------------------------------
+  continuity(shape: ShapeHandle, options: { samples?: number; tolerances?: Partial<ContinuityTolerances> } = {}): ContinuityTable {
+    const op = "continuity";
+    const samples = options.samples ?? 16;
+    if (!Number.isInteger(samples) || samples < 1 || samples > 256) throw new KernelError("BAD_ARGUMENT", op, `${op}: samples must be a whole number from 1 to 256, got ${samples}`);
+    const tolerances: ContinuityTolerances = { ...CONTINUITY_TOLERANCES, ...options.tolerances };
+    const mark = this.raw.checkpoint();
+    try {
+      const edges = this.raw.getSubShapes(shape, "edge") as ShapeHandle[];
+      const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
+      // Which faces use each edge, through hash buckets (isSame decides within a bucket).
+      const index = new Map<number, number[]>();
+      edges.forEach((e, i) => {
+        const key = this.raw.hashCode(e, 1 << 30);
+        index.set(key, [...(index.get(key) ?? []), i]);
+      });
+      const users = edges.map(() => [] as number[]);
+      faces.forEach((f, fi) => {
+        for (const e of this.raw.getSubShapes(f, "edge") as ShapeHandle[]) {
+          const i = (index.get(this.raw.hashCode(e, 1 << 30)) ?? []).find((j) => this.raw.isSame(edges[j]!, e));
+          if (i !== undefined && !users[i]!.includes(fi)) users[i]!.push(fi);
+        }
+      });
+      const box = this.raw.getBoundingBox(shape);
+      const size = Math.hypot(box.xmax - box.xmin, box.ymax - box.ymin, box.zmax - box.zmin);
+      const step = Math.min(0.01, Math.max(1e-4, 1e-3 * size));
+      const out: EdgeContinuity[] = [];
+      edges.forEach((edge, i) => {
+        const pair = users[i]!;
+        if (pair.length !== 2 || this.raw.curveLength(edge) < 1e-9) return;
+        const [a, b] = [faces[pair[0]!]!, faces[pair[1]!]!];
+        let gapMax = 0;
+        let angleMax = 0;
+        let jumpMax: number | null = 0;
+        let relMax = 0;
+        let g2 = true;
+        for (let s = 0; s < samples; s++) {
+          const { point: p, tangent: t } = this.curveAt(edge, (s + 0.5) / samples);
+          const sa = this.#surfaceAt(a, p);
+          const sb = this.#surfaceAt(b, p);
+          gapMax = Math.max(gapMax, gap(sa.point, p), gap(sb.point, p), gap(sa.point, sb.point));
+          const angle = angleBetween(sa.normal, sb.normal);
+          angleMax = Math.max(angleMax, angle);
+          if (angle > tolerances.angle || jumpMax === null) {
+            jumpMax = null;
+            continue;
+          }
+          // The second fundamental form of each face in the frame (t, d), d pointing into the face.
+          const fa = this.#curvatureForm(a, p, sa.normal, t, step);
+          const fb = this.#curvatureForm(b, p, sb.normal, t, step);
+          // d on b runs opposite to d on a, which flips the sign of the twist term.
+          const jump = Math.max(Math.abs(fa.tt - fb.tt), Math.abs(fa.dd - fb.dd), Math.abs(fa.td + fb.td));
+          const scale = Math.max(Math.abs(fa.tt), Math.abs(fa.dd), Math.abs(fb.tt), Math.abs(fb.dd));
+          const rel = scale > 0 ? jump / scale : 0;
+          jumpMax = Math.max(jumpMax, jump);
+          relMax = Math.max(relMax, rel);
+          if (jump > tolerances.curvature && rel > tolerances.relative) g2 = false;
+        }
+        const tangent = angleMax <= tolerances.angle && jumpMax !== null;
+        const cls = gapMax > tolerances.gap ? "gap" : !tangent ? "G0" : g2 ? "G2" : "G1";
+        out.push({ edge: i + 1, faces: [pair[0]! + 1, pair[1]! + 1], gap: gapMax, angle: angleMax, curvatureJump: tangent ? jumpMax : null, relativeJump: tangent ? relMax : null, class: cls });
+      });
+      return { edges: out, samples, tolerances };
+    } catch (e) {
+      throw toKernelError(op, e);
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+
+  curvature(shape: ShapeHandle, options: { grid?: number; tolerance?: number } = {}): CurvatureTable {
+    const op = "curvature";
+    const grid = options.grid ?? 8;
+    if (!Number.isInteger(grid) || grid < 1 || grid > 64) throw new KernelError("BAD_ARGUMENT", op, `${op}: grid must be a whole number from 1 to 64, got ${grid}`);
+    const tolerance = options.tolerance ?? 1e-5;
+    if (!Number.isFinite(tolerance) || tolerance <= 0) throw new KernelError("BAD_ARGUMENT", op, `${op}: tolerance must be a positive number (1/mm), got ${tolerance}`);
+    const mark = this.raw.checkpoint();
+    try {
+      const slots = this.#curvatureSlots();
+      const faces = (this.raw.getSubShapes(shape, "face") as ShapeHandle[]).map((face, i) => this.#faceCurvature(face, i + 1, grid, tolerance, slots));
+      return { faces, grid, tolerance };
+    } catch (e) {
+      throw toKernelError(op, e);
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+
+  // occt-wasm 5.8.1 returns surfaceCurvature's four numbers under the wrong names (min holds the
+  // mean, max the Gaussian, gaussian and mean the two principal curvatures), measured against the
+  // surface's own normal (Su x Sv) whichever way the face points. Learn which names hold the
+  // principal curvatures from a torus point whose curvatures are known, so a corrected binding
+  // keeps working, and refuse to guess when no reading fits.
+  #slots: [CurvatureSlot, CurvatureSlot] | undefined;
+  #curvatureSlots(): [CurvatureSlot, CurvatureSlot] {
+    if (this.#slots) return this.#slots;
+    const mark = this.raw.checkpoint();
+    try {
+      const face = (this.raw.getSubShapes(this.torus(20, 5), "face") as ShapeHandle[])[0]!;
+      const b = this.raw.uvBounds(face);
+      const [u, w] = [b.uMin + 0.7 * (b.uMax - b.uMin), b.vMin + 0.8 * (b.vMax - b.vMin)];
+      const p = t3(this.raw.pointOnSurface(face, u, w));
+      const rho = Math.hypot(p[0], p[1]);
+      // Outward: 1/5 around the tube, (rho - 20) / (5 rho) around the axis. Against Su x Sv,
+      // which points outward on a forward face, the principal and mean curvatures change sign.
+      const sigma = this.raw.shapeOrientation(face) === "reversed" ? -1 : 1;
+      const [k1, k2] = [-sigma / 5, (-sigma * (rho - 20)) / (5 * rho)];
+      const want: Record<"k1" | "k2" | "gaussian" | "mean", number> = { k1, k2, gaussian: k1 * k2, mean: (k1 + k2) / 2 };
+      const read = this.raw.surfaceCurvature(face, u, w);
+      const flipped = this.raw.surfaceCurvature(this.raw.reverseShape(face) as ShapeHandle, u, w);
+      const names = ["min", "max", "gaussian", "mean"] as const;
+      const holding = (x: number) => names.filter((n) => Math.abs(read[n] - x) <= 1e-9 && Math.abs(flipped[n] - x) <= 1e-9);
+      const [a, c] = [holding(want.k1), holding(want.k2)];
+      if (a.length !== 1 || c.length !== 1 || holding(want.gaussian).length !== 1 || holding(want.mean).length !== 1) {
+        throw new KernelError("UNKNOWN", "curvature", "curvature: this occt-wasm build's surfaceCurvature does not match a torus's known curvatures, so face curvature is not measured", { hint: "Report the occt-wasm version; the kernel adapter learns the binding's layout from a torus." });
+      }
+      this.#slots = [a[0]!, c[0]!];
+      return this.#slots;
+    } finally {
+      this.raw.releaseSince(mark);
+    }
+  }
+
+  // Principal curvatures at the centres of a grid x grid lattice over the face's parameter box,
+  // where they land inside the face, turned to point outward (positive = convex).
+  #faceCurvature(face: ShapeHandle, index: number, grid: number, tol: number, slots: [CurvatureSlot, CurvatureSlot]): FaceCurvature {
+    const sigma = this.raw.shapeOrientation(face) === "reversed" ? -1 : 1;
+    const b = this.raw.uvBounds(face);
+    const span = (x: [number, number], y: number): [number, number] => [Math.min(x[0], y), Math.max(x[1], y)];
+    let kMin: [number, number] = [Infinity, -Infinity];
+    let kMax = kMin, gaussian = kMin, mean = kMin;
+    let samples = 0, largest = 0, convex = 0, concave = 0, saddle = 0, up = false, down = false;
+    const take = (u: number, w: number) => {
+      const c = this.raw.surfaceCurvature(face, u, w);
+      const [x, y] = [-sigma * c[slots[0]], -sigma * c[slots[1]]];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      // + 0 turns -0 into 0.
+      const [lo, hi] = [Math.min(x, y) + 0, Math.max(x, y) + 0];
+      const h = (lo + hi) / 2;
+      samples++;
+      kMin = span(kMin, lo);
+      kMax = span(kMax, hi);
+      gaussian = span(gaussian, lo * hi + 0);
+      mean = span(mean, h);
+      largest = Math.max(largest, -lo, hi);
+      if (hi > tol && lo < -tol) saddle++;
+      else if (hi > tol) convex++;
+      else if (lo < -tol) concave++;
+      if (h > tol) up = true;
+      if (h < -tol) down = true;
+    };
+    for (let i = 0; i < grid; i++) {
+      for (let j = 0; j < grid; j++) {
+        const u = b.uMin + ((i + 0.5) / grid) * (b.uMax - b.uMin);
+        const w = b.vMin + ((j + 0.5) / grid) * (b.vMax - b.vMin);
+        if (this.raw.classifyPointOnFace(face, u, w) === "in") take(u, w);
+      }
+    }
+    // A sliver can miss every lattice point: measure once at the foot of its centre of mass.
+    if (samples === 0) {
+      const { u, v: w } = this.raw.uvFromPoint(face, this.raw.getSurfaceCenterOfMass(face));
+      take(u, w);
+    }
+    if (samples === 0) throw new KernelError("INVALID_RESULT", "curvature", `curvature: no point on face:${index} has a finite curvature`, { elements: [`face:${index}`] });
+    const ways = [convex, concave, saddle].filter((n) => n > 0).length;
+    const kind = ways === 0 ? "flat" : ways > 1 ? "mixed" : convex ? "convex" : concave ? "concave" : "saddle";
+    return { face: index, surface: String(this.raw.surfaceType(face)), samples, kMin, kMax, gaussian, mean, minRadius: largest > tol ? 1 / largest : null, kind, inflection: up && down };
+  }
+
+  // The surface point nearest p and the outward normal there.
+  #surfaceAt(face: ShapeHandle, p: Vec3): { point: Vec3; normal: Vec3; u: number; v: number } {
+    const { u, v: w } = this.raw.uvFromPoint(face, v(p));
+    return { point: t3(this.raw.pointOnSurface(face, u, w)), normal: t3(this.raw.surfaceNormal(face, u, w)), u, v: w };
+  }
+
+  // Normal curvatures along t, across into the face (d) and the twist term, each from the normal
+  // offset of a short step projected onto the surface (kappa = 2 n . (q - p) / s^2), with one
+  // Richardson step. d is the unit direction in the face's tangent plane, across t, that enters it.
+  #curvatureForm(face: ShapeHandle, p: Vec3, n: Vec3, t: Vec3, s: number): { tt: number; dd: number; td: number } {
+    // Try both ways across. A step off a B-spline face's natural boundary projects back onto the
+    // boundary ("on", not "out"), so take the way that lands inside, or else the way whose foot
+    // point moves: stepping off a natural boundary leaves the foot on the edge.
+    const across = normalized(cross(n, t));
+    const land = (sign: number) => {
+      const uv = this.raw.uvFromPoint(face, v([p[0] + sign * 10 * s * across[0], p[1] + sign * 10 * s * across[1], p[2] + sign * 10 * s * across[2]]));
+      return { inside: this.raw.classifyPointOnFace(face, uv.u, uv.v) === "in", moved: gap(t3(this.raw.pointOnSurface(face, uv.u, uv.v)), p) };
+    };
+    const [fwd, back] = [land(1), land(-1)];
+    const d: Vec3 = !fwd.inside && (back.inside || back.moved > fwd.moved) ? [-across[0], -across[1], -across[2]] : across;
+    const kappa = (e: Vec3): number => {
+      const at = (h: number): number => {
+        const q = this.#surfaceAt(face, [p[0] + h * e[0], p[1] + h * e[1], p[2] + h * e[2]]).point;
+        return (2 * ((q[0] - p[0]) * n[0] + (q[1] - p[1]) * n[1] + (q[2] - p[2]) * n[2])) / (h * h);
+      };
+      return (4 * at(s / 2) - at(s)) / 3;
+    };
+    const tt = kappa(t);
+    const dd = kappa(d);
+    const diag = kappa(normalized([t[0] + d[0], t[1] + d[1], t[2] + d[2]]));
+    return { tt, dd, td: diag - (tt + dd) / 2 };
+  }
+
+  // Edges used by only one face of a shell, other than seams (where a periodic face, such as a
+  // cylinder's side, meets itself: the kernel lists such an edge once for its face).
+  #openEdges(shell: ShapeHandle): ShapeHandle[] {
+    const buckets = new Map<number, Array<{ edge: ShapeHandle; face: ShapeHandle; uses: number }>>();
+    for (const face of this.raw.getSubShapes(shell, "face") as ShapeHandle[]) {
+      for (const edge of this.raw.getSubShapes(face, "edge") as ShapeHandle[]) {
+        const key = this.raw.hashCode(edge, 1 << 30);
+        const list = buckets.get(key) ?? [];
+        const seen = list.find((x) => this.raw.isSame(x.edge, edge));
+        if (seen) seen.uses++;
+        else list.push({ edge, face, uses: 1 });
+        buckets.set(key, list);
+      }
+    }
+    return [...buckets.values()].flat().filter((x) => x.uses < 2 && !this.#isSeam(x.face, x.edge)).map((x) => x.edge);
+  }
+
+  // A seam lies on the face's parameter boundary in a direction where the surface closes on itself.
+  #isSeam(face: ShapeHandle, edge: ShapeHandle): boolean {
+    const mid = this.curveAt(edge, 0.5).point;
+    const { u, v: w } = this.raw.uvFromPoint(face, v(mid));
+    const b = this.raw.uvBounds(face);
+    const eps = 1e-7 * Math.max(1, Math.abs(b.uMax - b.uMin), Math.abs(b.vMax - b.vMin));
+    const at = (s: number, t: number) => t3(this.raw.pointOnSurface(face, s, t));
+    if ((Math.abs(u - b.uMin) < eps || Math.abs(u - b.uMax) < eps) && gap(at(b.uMin, w), at(b.uMax, w)) < 1e-7) return true;
+    return (Math.abs(w - b.vMin) < eps || Math.abs(w - b.vMax) < eps) && gap(at(u, b.vMin), at(u, b.vMax)) < 1e-7;
+  }
+
+  // An edge becomes a one-edge wire; a wire stays; anything else is refused.
+  #asWire(op: string, what: string, shape: ShapeHandle): ShapeHandle {
+    const type = this.#call(op, () => this.raw.getShapeType(shape)) as ShapeKind;
+    if (type === "wire") return shape;
+    if (type === "edge") return this.wire([shape]);
+    throw new KernelError("BAD_ARGUMENT", op, `${op}: ${what} must be a wire or an edge, got ${withArticle(type)}`);
+  }
+
+  // Refuse a shape of the wrong type before the kernel sees it.
+  #mustBe(op: string, shape: ShapeHandle, ...kinds: ShapeKind[]): void {
+    const type = this.#call(op, () => this.raw.getShapeType(shape)) as ShapeKind;
+    if (!kinds.includes(type)) throw new KernelError("BAD_ARGUMENT", op, `${op}: needs ${kinds.map(withArticle).join(" or ")}, got ${withArticle(type)}`);
   }
 
   // ---- transforms ------------------------------------------------------------------------
@@ -359,6 +954,57 @@ class OcctAdapter implements Kernel {
       throw new KernelError(e.code, e.op, `${e.message} (the kernel named no edge; elements lists the ${edges.length} edges asked for)`, detail);
     }
   }
+  draft(shape: ShapeHandle, angleDeg: number, options: { pull: Vec3; neutral?: Vec3 }): ShapeHandle {
+    const op = "draft";
+    finite(op, angleDeg);
+    if (angleDeg === 0 || Math.abs(angleDeg) > 45) throw new KernelError("BAD_ARGUMENT", op, `${op}: the angle must be between -45 and 45 degrees and not 0, got ${angleDeg}`);
+    const vec = (what: string, x: Vec3 | undefined) => {
+      if (!Array.isArray(x) || x.length !== 3) throw new KernelError("BAD_ARGUMENT", op, `${op}: the ${what} must be [x, y, z]`);
+      finite(op, ...x);
+    };
+    vec("pull", options.pull);
+    const len = Math.hypot(...options.pull);
+    if (len === 0) throw new KernelError("BAD_ARGUMENT", op, `${op}: the pull must not be the zero vector`);
+    const pull: Vec3 = [options.pull[0] / len, options.pull[1] / len, options.pull[2] / len];
+    const neutral = options.neutral ?? [0, 0, 0];
+    vec("neutral point", neutral);
+    const solid = this.asSolid(shape);
+    // occt-wasm drafts about the XY plane through the origin and only with a pull along Z (any
+    // other pull fails), so move the neutral point to the origin and turn the pull onto +Z, draft
+    // there, then turn and move back. The turn is about pull x Z by the angle between them.
+    const angleToZ = Math.acos(Math.max(-1, Math.min(1, pull[2])));
+    const axisToZ: Vec3 = Math.abs(pull[2]) > 1 - 1e-12 ? [1, 0, 0] : normalized([pull[1], -pull[0], 0]);
+    const there = (h: ShapeHandle) => this.raw.rotate(this.raw.translate(h, -neutral[0], -neutral[1], -neutral[2]) as ShapeHandle, { point: v([0, 0, 0]), direction: v(axisToZ) }, angleToZ) as ShapeHandle;
+    const back = (h: ShapeHandle) => this.raw.translate(this.raw.rotate(h, { point: v([0, 0, 0]), direction: v(axisToZ) }, -angleToZ) as ShapeHandle, neutral[0], neutral[1], neutral[2]) as ShapeHandle;
+    // A wall runs along the pull: its normal is square to it (to +Z, once turned) at points spread over it.
+    const isWall = (f: ShapeHandle): boolean => {
+      const b = this.raw.uvBounds(f);
+      return [[0.3, 0.3], [0.7, 0.6], [0.5, 0.9]].every(([a, c]) => Math.abs(t3(this.raw.surfaceNormal(f, b.uMin + a! * (b.uMax - b.uMin), b.vMin + c! * (b.vMax - b.vMin)))[2]) < 1e-9);
+    };
+    let s = this.#call(op, () => there(solid));
+    const walls = this.#call(op, () => (this.raw.getSubShapes(s, "face") as ShapeHandle[]).filter(isWall).length);
+    if (walls === 0) {
+      throw new KernelError("BAD_ARGUMENT", op, `${op}: no wall runs along the pull [${pull.map((x) => +x.toFixed(6)).join(", ")}], so there is nothing to draft`, { hint: "Draft tapers the walls an extrusion leaves along its direction; pull along that direction." });
+    }
+    return this.#checked(op, () => {
+      // A drafted wall no longer runs along the pull, so each pass finds the next one.
+      for (let i = 0; i < walls; i++) {
+        const wall = (this.raw.getSubShapes(s, "face") as ShapeHandle[]).find(isWall);
+        if (!wall) break;
+        const kind = String(this.raw.surfaceType(wall));
+        try {
+          s = this.raw.draft(s, wall, (angleDeg * Math.PI) / 180, v([0, 0, 1])) as ShapeHandle;
+        } catch (e) {
+          throw new KernelError("CONSTRUCTION_FAILED", op, `${op}: the kernel could not draft ${withArticle(kind)} wall (${toKernelError(op, e).message})`, {
+            hint: "Draft works on planar, cylindrical and conical walls, before fillets that meet them. Build the taper into a freeform wall instead, for example a loft to a smaller top section.",
+            cause: e,
+          });
+        }
+      }
+      return back(s);
+    });
+  }
+
   shell(solid: ShapeHandle, facesToRemove: ShapeHandle[], thickness: number, tolerance = 1e-6): ShapeHandle {
     finite("shell", thickness, tolerance);
     if (thickness === 0) throw new KernelError("BAD_ARGUMENT", "shell", "shell: thickness must not be 0");
@@ -424,7 +1070,7 @@ class OcctAdapter implements Kernel {
         index,
         surface: k.surfaceType(face),
         area: k.getSurfaceArea(face),
-        bbox: box3(k.getBoundingBox(face)),
+        bbox: this.#tightBox(face),
         center: t3(k.getSurfaceCenterOfMass(face)),
         normal: t3(k.surfaceNormal(face, u, w)),
       };
@@ -454,7 +1100,96 @@ class OcctAdapter implements Kernel {
     return this.#call("area", () => this.raw.getSurfaceArea(shape));
   }
   bbox(shape: ShapeHandle): BBox {
-    return this.#call("bbox", () => box3(this.raw.getBoundingBox(shape, { precise: true })));
+    return this.#call("bbox", () => this.#tightBox(shape));
+  }
+
+  // The kernel's precise box bounds each face's whole underlying surface, so a face that a cut
+  // trims keeps the box of the uncut surface (a sphere cut at y = 5 still reached y = 10). Edges
+  // are bounded curves, so their boxes are exact: a side of the precise box that an edge reaches
+  // is right. Any other side is the extreme of a face's inside, or of a part of its surface the
+  // face trims away. So sample each face that could reach past the edges there (by its loose
+  // box, which holds the precise one) on a grid inside the face, climb from the best sample, and
+  // keep the precise side when the climb reaches it. A mesh would do too, at ten times the cost.
+  #tightBox(shape: ShapeHandle): BBox {
+    const mark = this.raw.checkpoint();
+    try {
+      const precise = box3(this.raw.getBoundingBox(shape, { precise: true }));
+      const size = Math.hypot(...[0, 1, 2].map((i) => precise.max[i]! - precise.min[i]!));
+      const pad = 1e-6 * Math.max(1, size);
+      const reach = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+      for (const e of this.raw.getSubShapes(shape, "edge") as ShapeHandle[]) {
+        const b = box3(this.raw.getBoundingBox(e, { precise: true }));
+        for (let i = 0; i < 3; i++) {
+          reach.min[i] = Math.min(reach.min[i]!, b.min[i]!);
+          reach.max[i] = Math.max(reach.max[i]!, b.max[i]!);
+        }
+      }
+      const sides: Array<{ i: number; sign: 1 | -1 }> = [];
+      for (let i = 0; i < 3; i++) {
+        if (precise.max[i]! - reach.max[i]! > pad) sides.push({ i, sign: 1 });
+        if (reach.min[i]! - precise.min[i]! > pad) sides.push({ i, sign: -1 });
+      }
+      if (sides.length === 0) return precise;
+      const out: BBox = { min: [...precise.min] as Vec3, max: [...precise.max] as Vec3 };
+      const best = sides.map(({ i, sign }) => (sign > 0 ? reach.max[i]! : -reach.min[i]!));
+      const faces = this.raw.getSubShapes(shape, "face") as ShapeHandle[];
+      for (const f of faces) {
+        const loose = box3(this.raw.getBoundingBox(f, { precise: false }));
+        const want = sides.map(({ i, sign }, k) => (sign > 0 ? loose.max[i]! : -loose.min[i]!) > best[k]! + pad);
+        if (!want.some(Boolean)) continue;
+        const b = this.raw.uvBounds(f);
+        const inside = (u: number, w: number) => this.raw.classifyPointOnFace(f, u, w) !== "out";
+        const at = (u: number, w: number) => t3(this.raw.pointOnSurface(f, u, w));
+        const n = 12;
+        const samples: Array<{ u: number; w: number; p: Vec3 }> = [];
+        for (let a = 0; a <= n; a++) {
+          for (let c = 0; c <= n; c++) {
+            const u = b.uMin + (a / n) * (b.uMax - b.uMin);
+            const w = b.vMin + (c / n) * (b.vMax - b.vMin);
+            if (inside(u, w)) samples.push({ u, w, p: at(u, w) });
+          }
+        }
+        sides.forEach(({ i, sign }, k) => {
+          if (!want[k]) return;
+          let top = samples.reduce<(typeof samples)[number] | undefined>((x, y) => (!x || sign * y.p[i]! > sign * x.p[i]! ? y : x), undefined);
+          if (!top || sign * top.p[i]! <= best[k]!) return;
+          // Climb: step to a neighbour that is higher and still inside the face, else halve the step.
+          let { u, w } = top;
+          let value = sign * top.p[i]!;
+          let du = (b.uMax - b.uMin) / n;
+          let dv = (b.vMax - b.vMin) / n;
+          const clampU = (x: number) => Math.min(b.uMax, Math.max(b.uMin, x));
+          const clampV = (x: number) => Math.min(b.vMax, Math.max(b.vMin, x));
+          for (let it = 0; it < 400 && (du > 1e-13 * (b.uMax - b.uMin) || dv > 1e-13 * (b.vMax - b.vMin)); it++) {
+            let moved = false;
+            for (const [x, y] of [[du, 0], [-du, 0], [0, dv], [0, -dv], [du, dv], [du, -dv], [-du, dv], [-du, -dv]] as const) {
+              const uu = clampU(u + x);
+              const ww = clampV(w + y);
+              const val = sign * at(uu, ww)[i]!;
+              if (val > value && inside(uu, ww)) {
+                [u, w, value] = [uu, ww, val];
+                moved = true;
+                break;
+              }
+            }
+            if (!moved) {
+              du /= 2;
+              dv /= 2;
+            }
+          }
+          best[k] = Math.max(best[k]!, value);
+          top = undefined;
+        });
+      }
+      sides.forEach(({ i, sign }, k) => {
+        const side = sign > 0 ? "max" : "min";
+        // Reached within the pad: the precise side is the extreme (and the kernel's own number).
+        if (Math.abs(sign * precise[side][i]! - best[k]!) > pad) out[side][i] = sign * best[k]!;
+      });
+      return out;
+    } finally {
+      this.raw.releaseSince(mark);
+    }
   }
   centerOfMass(shape: ShapeHandle): Vec3 {
     return this.#call("centerOfMass", () => t3(this.raw.getCenterOfMass(shape)));

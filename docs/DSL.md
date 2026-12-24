@@ -36,7 +36,7 @@ Scripts run in a QuickJS sandbox with no file system, network, timers or Date. M
 
 An overview of every entry in this version. `docs {query: "<name>"}` gives the signature and an example.
 
-Shapes, profiles and operations: `Param.number`, `Param.bool`, `Param.choice`, `Param.string`, `box`, `cylinder`, `sphere`, `torus`, `rect`, `roundedRect`, `circle2d`, `ellipse`, `ngon`, `star`, `slot`, `polygon`, `path`, `sketch.extrude`, `sketch.revolve`, `sketch.loftTo`, `loft`, `sketch.offset`, `sketch.filletCorners`, `sketch.chamferCorners`, `sketch.transform`, `sketch.boolean`, `sketch.measure`, `add`, `subtract`, `intersect`, `cutPlane`, `translate`, `rotate`, `scale`, `mirror`, `pointAlong`, `moveTo`, `clone`, `fillet`, `chamfer`, `chamferBottomEdges`, `shell`, `edges`, `linearPattern`, `circularPattern`, `mirrorCopy`, `measure`, `color`, `name`, `withReferences`, `attachTo`, `connector`, `withConnectors`, `matchTo`.
+Shapes, profiles and operations: `Param.number`, `Param.bool`, `Param.choice`, `Param.string`, `box`, `cylinder`, `sphere`, `torus`, `rect`, `roundedRect`, `circle2d`, `ellipse`, `ngon`, `star`, `slot`, `polygon`, `spline2d`, `spline3d`, `helix`, `polyline3d`, `sweep`, `surface`, `fill`, `sew`, `thicken`, `path`, `sketch.extrude`, `sketch.revolve`, `sketch.loftTo`, `loft`, `sketch.place`, `sketch.offset`, `sketch.filletCorners`, `sketch.chamferCorners`, `sketch.transform`, `sketch.boolean`, `sketch.measure`, `add`, `subtract`, `intersect`, `cutPlane`, `translate`, `rotate`, `scale`, `mirror`, `pointAlong`, `moveTo`, `clone`, `fillet`, `chamfer`, `chamferBottomEdges`, `draft`, `shell`, `edges`, `linearPattern`, `circularPattern`, `mirrorCopy`, `measure`, `color`, `name`, `withReferences`, `attachTo`, `connector`, `withConnectors`, `matchTo`.
 
 Standard parts: `lib.fastener`, `lib.clearanceHole`, `lib.screwCutter`, `lib.heatSetPocket`, `lib.hexNutPocket`, `lib.bolt`, `lib.nut`, `lib.washer`.
 
@@ -269,6 +269,145 @@ Example:
 return polygon([[0, 0], [40, 0], [40, 5], [5, 30], [0, 30]]).extrude(8);
 ```
 
+### spline2d
+
+```js
+spline2d([[x, y], ...], { closed, tangents: [[sx, sy], [ex, ey]] })
+```
+
+A profile through the points: a cubic B-spline that passes through every point. closed: true makes it periodic, smooth all the way round. Open, a straight line runs from the last point back to the first, unless the last point repeats the first (then the curve closes with a corner there). tangents fix the directions at the first and last point of an open spline (only the direction counts; an Open3DJ extension). Repeated points in a row are removed. The 3dj workbench draws a different curve through the same points, so a script with spline2d gives other geometry there.
+
+Example:
+
+```js
+// A pebble-shaped plate through six points, smooth all the way round.
+return spline2d([[0, 0], [30, -6], [55, 4], [50, 22], [25, 28], [4, 18]], { closed: true }).extrude(4);
+```
+
+### spline3d
+
+```js
+spline3d([[x, y, z], ...], { closed, tangents: [[sx, sy, sz], [ex, ey, ez]] })
+```
+
+A 3D curve through the points (a cubic B-spline), for sweep paths and guides. closed: true makes it periodic and smooth all round; tangents fix the directions at the first and last point of an open curve. Curves move with .translate() and .rotate() and measure with .length(). Return the solid you sweep, not the curve.
+
+Example:
+
+```js
+// A bent tube through four points, 8 mm across with a 1 mm wall.
+const bend = spline3d([[0, 0, 0], [40, 0, 10], [80, 20, 10], [100, 40, 0]]);
+return sweep(circle2d(4).subtract(circle2d(3)), bend);
+```
+
+### helix
+
+```js
+helix(radius, pitch, height, { leftHanded })
+```
+
+A helix up +Z from the origin, starting at (radius, 0, 0); pitch is the rise per turn. Right-handed unless leftHanded. A curve for sweep: sweep(circle2d(1), helix(10, 5, 20)) is a coil spring.
+
+Example:
+
+```js
+// A coil spring: 1.5 mm wire on a 10 mm coil radius, 6 turns of 5 mm.
+return sweep(circle2d(0.75), helix(10, 5, 30));
+```
+
+### polyline3d
+
+```js
+polyline3d([[x, y, z], ...])
+```
+
+A 3D path of straight segments through the points, for sweep. Sweep mitres its sharp corners, or rounds them with corners: 'round'.
+
+Example:
+
+```js
+// A frame tube, 20 mm across with a 2 mm wall, with one mitred bend.
+return sweep(circle2d(10).subtract(circle2d(8)), polyline3d([[0, 0, 0], [0, 0, 300], [250, 0, 300]]));
+```
+
+### sweep
+
+```js
+sweep(profile, path, { orient, up, guide, corners })
+```
+
+Sweep a 2D profile along a curve into a solid. The profile is put across the path's start: sketch +Z along the path, sketch +Y towards up (default [0, 0, 1]), so a path that starts up +Z keeps the profile as drawn. Holes in the profile sweep into a tube. orient: 'fixed' (the default, no twist), 'frenet' (follows the bend), 'up' (keeps up as the binormal) or 'guide' (turns towards guide, a curve). corners: 'right' (the default, mitred) or 'round'. A profile that reaches farther than the path's tightest bend radius, or a path that comes back within twice that reach (a coil wire thicker than its pitch), fails with KERNEL_INVALID_RESULT instead of a solid that overlaps itself.
+
+Example:
+
+```js
+// A square bar twisted a quarter turn by a helical guide.
+return sweep(rect(4, 4), polyline3d([[0, 0, 0], [0, 0, 20]]), { orient: "guide", guide: helix(5, 80, 20) });
+```
+
+### surface
+
+```js
+surface([[p00, p01, ...], [p10, p11, ...], ...])
+```
+
+A free-form surface through a grid of [x, y, z] points: rows[i][j], every row the same length, at least 2 x 2. It is a B-spline that passes through every point; its normal is (along a row) x (down the rows). Surfaces move with .translate(), .rotate() and .mirror(normal) and measure with .area(). A surface is not a solid: thicken it, s.thicken(t), or sew surfaces into a closed solid, sew(a, b, ...).
+
+Example:
+
+```js
+// A gently domed 100 x 60 panel, 2 mm thick.
+const dome = surface([0, 1, 2].map((i) => [0, 1, 2].map((j) => [i * 50, j * 30, i === 1 && j === 1 ? 8 : 0])));
+return dome.thicken(2);
+```
+
+### fill
+
+```js
+fill(curve)
+```
+
+A surface inside a closed curve (a placed sketch, a closed spline3d or a closed polyline3d): a flat face when the curve is flat, otherwise a smooth fill that meets the curve only. That fill is G0: it has no tangency to its neighbours (G1 and G2 fills are not available yet).
+
+Example:
+
+```js
+// A disc filled inside a circle, thickened into a 3 mm plate.
+return fill(circle2d(20).place()).thicken(3);
+```
+
+### sew
+
+```js
+sew(a, b, ...)
+```
+
+Sew surfaces that meet edge to edge into one closed solid. Refuses surfaces that leave open edges, saying how many and where, and turns an inside-out result the right way.
+
+Example:
+
+```js
+// A pillow: a domed top sewn to a flat base along their shared edges.
+const grid = (h) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => [i * 40, j * 40, i === 1 && j === 1 ? h : 0]));
+return sew(surface(grid(15)), surface(grid(0)));
+```
+
+### thicken
+
+```js
+thicken(surface, t) / surface.thicken(t)
+```
+
+Thicken a surface into a panel t thick along its normal (a negative t: against it), for body panels and shells.
+
+Example:
+
+```js
+// A 2 mm body panel from a curved surface, grown against its normal (down).
+const panel = surface([[[0, 0, 0], [50, 0, 6], [100, 0, 0]], [[0, 60, 0], [50, 60, 6], [100, 60, 0]]]);
+return thicken(panel, -2);
+```
+
 ### path
 
 ```js
@@ -329,15 +468,32 @@ return rect(30, 30).loftTo(circle2d(8), 25);
 ### loft
 
 ```js
-loft([profiles], [heights])
+loft([profiles], [heights]) | loft([sections], { ruled, start, end })
 ```
 
-Loft through profiles placed at the given heights.
+Loft through profiles placed at the given heights, or through sections placed in 3D with sketch.place() (or closed 3D curves). ruled: true goes straight between sections; start and end are points the loft begins or ends in, for a nose or a tail. Smooth lofts pass through every section and may bulge a little between them.
 
 Example:
 
 ```js
 return loft([rect(30, 30), circle2d(12), rect(10, 10)], [0, 15, 30]);
+```
+
+### sketch.place
+
+```js
+sketch.place({ origin, normal, up })
+```
+
+Put a profile on a plane in 3D, as a section for loft: sketch +Z along normal (default [0, 0, 1]) and sketch +Y towards up (default [0, 0, 1]; +Y when the normal is along up). On a station plane with normal [1, 0, 0], the sketch's x runs along +Y and its y up +Z. The profile must be one closed outline without holes. Returns a curve.
+
+Example:
+
+```js
+// A nose lofted through station sections along X, ending in a point.
+const tail = circle2d(20).place({ normal: [1, 0, 0] });
+const mid = ellipse(24, 16).place({ origin: [60, 0, 0], normal: [1, 0, 0] });
+return loft([tail, mid], { end: [110, 0, 4] });
 ```
 
 ### sketch.offset
@@ -626,6 +782,20 @@ Example:
 
 ```js
 return chamferBottomEdges(box(40, 30, 10), 0.4); // keep the first layer from spreading (elephant's foot)
+```
+
+### draft
+
+```js
+shape.draft(angle, { pull = [0, 0, 1], neutral = [0, 0, 0] }) / draft(shape, angle, options)
+```
+
+Taper every wall that runs along the pull by angle degrees about the neutral plane through neutral, so a moulded part releases: outer walls lean in towards the pull, holes open out. Planar, cylindrical and conical walls; draft before filleting the edges they meet. Open3DJ extension.
+
+Example:
+
+```js
+return box(60, 40, 20).subtract(cylinder(25, 4)).draft(2); // walls lean in 2 degrees towards +Z, the hole opens out
 ```
 
 ### shell
@@ -950,7 +1120,6 @@ return lib.washer("M5");
 These 3dj entries throw DSL_NOT_IMPLEMENTED in S1. Build the same shape from the entries above.
 
 - `text2d(str, { size })`: Text profile.
-- `spline2d(points, { closed })`: Spline profile.
 - `child.onFace(parent, face, { u, v, protrude })`: Place on a face.
 - `shape.hole(face, { diameter, ... })`: Holes with counterbores and countersinks.
 - `shape.cutout(sketch.onFace(...), { depth })`: Pocket from a sketch on a face.
@@ -1121,9 +1290,9 @@ Fix: Use a thinner wall, or shell before adding fillets (keep corner radii large
 
 ### KERNEL_INVALID_RESULT
 
-An operation returned a shape that is not a valid solid, or a shell that is wrong although valid. elements names faulty faces.
+An operation returned a shape that is not a valid solid, or a shell that is wrong although valid, or a sweep would overlap itself. elements names faulty faces.
 
-Fix: Follow the hint. For shell: thinner walls, or shell first and fillet after.
+Fix: Follow the hint. For shell: thinner walls, or shell first and fillet after. For sweep: a smaller profile, a wider bend, or more room between the turns of a helix.
 
 ### KERNEL_NOT_A_SOLID
 

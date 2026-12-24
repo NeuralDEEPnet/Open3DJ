@@ -31,6 +31,32 @@ return box(10, 10, label.length + 2);`,
   roundedRect: "return roundedRect(60, 40, 6).extrude(3);",
   circle2d: "return circle2d(10).extrude(2);",
   ellipse: "return ellipse(12, 6).extrude(3);",
+  "sketch.place": `// A nose lofted through station sections along X, ending in a point.
+const tail = circle2d(20).place({ normal: [1, 0, 0] });
+const mid = ellipse(24, 16).place({ origin: [60, 0, 0], normal: [1, 0, 0] });
+return loft([tail, mid], { end: [110, 0, 4] });`,
+  surface: `// A gently domed 100 x 60 panel, 2 mm thick.
+const dome = surface([0, 1, 2].map((i) => [0, 1, 2].map((j) => [i * 50, j * 30, i === 1 && j === 1 ? 8 : 0])));
+return dome.thicken(2);`,
+  fill: `// A disc filled inside a circle, thickened into a 3 mm plate.
+return fill(circle2d(20).place()).thicken(3);`,
+  sew: `// A pillow: a domed top sewn to a flat base along their shared edges.
+const grid = (h) => [0, 1, 2].map((i) => [0, 1, 2].map((j) => [i * 40, j * 40, i === 1 && j === 1 ? h : 0]));
+return sew(surface(grid(15)), surface(grid(0)));`,
+  thicken: `// A 2 mm body panel from a curved surface, grown against its normal (down).
+const panel = surface([[[0, 0, 0], [50, 0, 6], [100, 0, 0]], [[0, 60, 0], [50, 60, 6], [100, 60, 0]]]);
+return thicken(panel, -2);`,
+  spline3d: `// A bent tube through four points, 8 mm across with a 1 mm wall.
+const bend = spline3d([[0, 0, 0], [40, 0, 10], [80, 20, 10], [100, 40, 0]]);
+return sweep(circle2d(4).subtract(circle2d(3)), bend);`,
+  helix: `// A coil spring: 1.5 mm wire on a 10 mm coil radius, 6 turns of 5 mm.
+return sweep(circle2d(0.75), helix(10, 5, 30));`,
+  polyline3d: `// A frame tube, 20 mm across with a 2 mm wall, with one mitred bend.
+return sweep(circle2d(10).subtract(circle2d(8)), polyline3d([[0, 0, 0], [0, 0, 300], [250, 0, 300]]));`,
+  sweep: `// A square bar twisted a quarter turn by a helical guide.
+return sweep(rect(4, 4), polyline3d([[0, 0, 0], [0, 0, 20]]), { orient: "guide", guide: helix(5, 80, 20) });`,
+  spline2d: `// A pebble-shaped plate through six points, smooth all the way round.
+return spline2d([[0, 0], [30, -6], [55, 4], [50, 22], [25, 28], [4, 18]], { closed: true }).extrude(4);`,
   ngon: "return ngon(6, 10).extrude(5).subtract(cylinder(7, 3).translate(0, 0, -1)); // a hex nut blank",
   star: "return star(5, 20, 8).extrude(3);",
   slot: "return box(50, 20, 4).subtract(slot(30, 6).extrude(6).translateZ(-1));",
@@ -68,6 +94,7 @@ return [
   fillet: "return fillet(box(40, 30, 10), 2, { atZ: 10 }); // round the four top edges",
   chamfer: "return chamfer(box(40, 30, 10), 1, { parallel: [0, 0, 1] }); // break the vertical edges",
   chamferBottomEdges: "return chamferBottomEdges(box(40, 30, 10), 0.4); // keep the first layer from spreading (elephant's foot)",
+  draft: "return box(60, 40, 20).subtract(cylinder(25, 4)).draft(2); // walls lean in 2 degrees towards +Z, the hole opens out",
   shell: "return roundedRect(60, 40, 5).extrude(25).shell(2); // open-top tray, 2 mm walls inside the skin",
   edges: `console.log(JSON.stringify(box(20, 20, 10).edges({ atZ: 10 }).map((e) => e.length)));
 return box(20, 20, 10);`,
@@ -194,7 +221,7 @@ export const PLAYBOOK: readonly PlaybookEntry[] = [
   { code: "KERNEL_FILLET_FAILED", meaning: "OCCT could not round the chosen edges. elements names them (edge:N).", fix: "Use a smaller radius, or fillet fewer edges at once; fillet before boolean cuts that meet the edge." },
   { code: "KERNEL_CHAMFER_FAILED", meaning: "OCCT could not chamfer the chosen edges.", fix: "Use a smaller size or fewer edges." },
   { code: "KERNEL_SHELL_FAILED", meaning: "OCCT could not hollow the solid.", fix: "Use a thinner wall, or shell before adding fillets (keep corner radii larger than the wall)." },
-  { code: "KERNEL_INVALID_RESULT", meaning: "An operation returned a shape that is not a valid solid, or a shell that is wrong although valid. elements names faulty faces.", fix: "Follow the hint. For shell: thinner walls, or shell first and fillet after." },
+  { code: "KERNEL_INVALID_RESULT", meaning: "An operation returned a shape that is not a valid solid, or a shell that is wrong although valid, or a sweep would overlap itself. elements names faulty faces.", fix: "Follow the hint. For shell: thinner walls, or shell first and fillet after. For sweep: a smaller profile, a wider bend, or more room between the turns of a helix." },
   { code: "KERNEL_NOT_A_SOLID", meaning: "A feature needs one solid but got several bodies or a surface.", fix: "Union the bodies first, or apply the feature to each body." },
   { code: "KERNEL_CONSTRUCTION_FAILED", meaning: "A primitive or profile could not be built, for example a zero-size box or a self-crossing polygon.", fix: "Check sizes and point order." },
   { code: "KERNEL_BAD_ARGUMENT", meaning: "The kernel refused an argument, for example a size that is not a finite number.", fix: "Check the numbers passed at the reported line; docs {query: \"<entry>\"} gives the ranges." },
@@ -267,10 +294,10 @@ The CLI does the same: \`open3dj run part.o3j.js\`, \`open3dj render part.o3j\`,
 Scripts run in a QuickJS sandbox with no file system, network, timers or Date. Math.random is seeded. Limits: 2 s of script CPU time (kernel time excluded), 128 MiB of memory, 5000 kernel calls and 20000 live shapes per run, and at most 1000 items in one list argument (split longer lists into several calls). console.log output is kept with the run, never printed to the MCP stream.
 `;
 
-/** One compact section that names every S1 entry, so an agent can see what exists. */
+/** One compact section that names every available entry, so an agent can see what exists. */
 function allEntries(entries: readonly DslEntry[]): string {
   const names = (list: readonly DslEntry[]) => list.map((e) => `\`${e.name}\``).join(", ");
-  const now = entries.filter((e) => e.step === "S1");
+  const now = entries.filter((e) => e.step !== "later");
   return [
     "### All entries",
     "",
@@ -316,8 +343,8 @@ function entrySection(e: DslEntry): string {
 }
 
 export function renderDslDoc(entries: readonly DslEntry[] = DSL_ENTRIES, gallery: readonly GalleryExample[] = galleryExamples()): string {
-  const now = entries.filter((e) => e.step === "S1");
-  const later = entries.filter((e) => e.step !== "S1");
+  const now = entries.filter((e) => e.step !== "later");
+  const later = entries.filter((e) => e.step === "later");
   const core = now.filter((e) => !e.name.startsWith("lib."));
   const lib = now.filter((e) => e.name.startsWith("lib."));
   const parts = [

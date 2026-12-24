@@ -166,6 +166,77 @@ export interface PartGateRun {
   shape_hash: string;
 }
 
+/** One edge where two faces of a part meet, and how smoothly (inspect fields=[continuity]). */
+export interface EdgeContinuityEntry {
+  /** The edge's element address, edge:<n>. */
+  edge: string;
+  /** The two faces that meet there, face:<n>. */
+  faces: [string, string];
+  /** The largest gap between the two faces' surfaces at the samples, mm. */
+  gap_mm: number;
+  /** The largest angle between their outward normals, degrees. */
+  angle_deg: number;
+  /** Where the faces are tangent: the largest curvature jump (1/mm) and that jump over the larger curvature. */
+  curvature_jump_per_mm?: number;
+  relative_jump?: number;
+  /** The highest continuity held at every sample. */
+  class: "G2" | "G1" | "G0" | "gap";
+}
+
+/**
+ * One curved face of a part and how it bends (inspect fields=[continuity]). Curvatures are in
+ * 1/mm, positive where the face bulges outward (convex), negative where it is hollow.
+ */
+export interface FaceCurvatureEntry {
+  /** The face's element address, face:<n>. */
+  face: string;
+  /** The kernel's surface kind: cylinder, cone, sphere, torus, bspline and so on. */
+  surface: string;
+  /** convex or concave: every curved sample bends outward, or inward; saddle: both ways at once; mixed: more than one of these. */
+  kind: "convex" | "concave" | "saddle" | "mixed";
+  /** The radius of the tightest bend sampled, mm. */
+  min_radius_mm: number;
+  /** [lowest, highest] of the smaller principal curvature over the samples. */
+  k_min_per_mm: [number, number];
+  /** [lowest, highest] of the larger principal curvature over the samples. */
+  k_max_per_mm: [number, number];
+  /** The mean curvature takes both signs: the face inflects, as an S-section does. */
+  inflection: boolean;
+  /** Sample points that landed inside the face. */
+  samples: number;
+}
+
+/** One definition's continuity table, in the definition's own frame. */
+export interface PartContinuity {
+  def: string;
+  /** Edges in report order: gaps, then G1 edges by curvature jump, then G0 by angle (shallow first), then G2. */
+  edges: EdgeContinuityEntry[];
+  counts: { G2: number; G1: number; G0: number; gap: number };
+  /** Edges left out of the list past the limit (counts still include them). */
+  omitted?: number;
+  /** Curved faces in report order: those that inflect, then by tightest radius. Flat faces are only counted. */
+  faces: FaceCurvatureEntry[];
+  /** Faces by kind (every face), and how many of them inflect. */
+  face_counts: { flat: number; convex: number; concave: number; saddle: number; mixed: number; inflected: number };
+  /** Curved faces left out of the list past the limit. */
+  faces_omitted?: number;
+  /** The tightest bend on any curved face of the part, listed or not; absent when every face is flat. */
+  tightest?: { face: string; min_radius_mm: number };
+}
+
+/** inspect fields=[continuity]: G0, G1 and G2 per shared edge and curvature per face, on the CPU kernel. */
+export interface ContinuityRun {
+  /** Sample points per edge, spaced evenly inside it. */
+  samples: number;
+  /** Face curvature samples: a grid x grid lattice over each face's parameter box, inside the face. */
+  grid: number;
+  /** flat_per_mm: a curvature at or under this in size counts as flat. */
+  tolerances: { gap_mm: number; angle_deg: number; curvature_per_mm: number; relative: number; flat_per_mm: number };
+  parts: PartContinuity[];
+  /** What the table measures and how. */
+  notes: string[];
+}
+
 /** inspect fields=[gates]: rule checks per part definition, never a print simulation. */
 export interface GateRun {
   profile: GateProfile;
@@ -438,7 +509,7 @@ export interface RunOutput {
   compute: ComputeBlock;
 }
 
-export type InspectField = "tree" | "refs" | "fits" | "measure" | "devices" | "job" | "selection" | "gates";
+export type InspectField = "tree" | "refs" | "fits" | "measure" | "devices" | "job" | "selection" | "gates" | "continuity";
 
 export interface InspectInput {
   project?: string;
@@ -492,6 +563,8 @@ export interface InspectOutput {
   selection?: ViewerSelection;
   /** With fields [gates]: print checks per part definition. */
   gates?: GateRun;
+  /** With fields [continuity]: how smoothly the faces of each part definition meet. */
+  continuity?: ContinuityRun;
   error?: ScriptError;
   compute: ComputeBlock;
 }

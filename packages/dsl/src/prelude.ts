@@ -19,17 +19,30 @@ function fail(code, message, hint) {
 }
 const NI = (name) => function () { throw fail("DSL_NOT_IMPLEMENTED", name + " is not implemented in Open3DJ DSL v1 yet", "Build the same shape from the implemented entries, or ask for this entry in an issue."); };
 
+const KIND_NAMES = { shape: "a 3D shape", sketch: "a 2D sketch", curve: "a curve", surface: "a surface" };
+const KIND_HINTS = {
+  curve: "Make a path with spline3d(), helix() or polyline3d().",
+  surface: "Make one with surface(rows of points) or fill(closed curve).",
+};
+const HAVE_HINTS = {
+  curve: "A curve is a path: sweep a profile along it, sweep(profile, curve).",
+  surface: "Thicken the surface, s.thicken(2), or sew surfaces into a closed solid, sew(a, b, ...).",
+};
 function idOf(x, kind, what) {
   const id = ids.get(x);
   if (id === undefined || (kind && kinds.get(x) !== kind)) {
-    if (kind === "shape" && kinds.get(x) === "sketch") throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a 3D shape, got a 2D sketch", "Extrude or revolve the sketch first.");
-    if (kind === "sketch" && kinds.get(x) === "shape") throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a 2D sketch, got a 3D shape");
-    throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a " + (kind === "sketch" ? "sketch" : "shape") + ", got " + (x === null ? "null" : isArray(x) ? "an array" : typeof x));
+    const have = kinds.get(x);
+    if (kind === "shape" && have === "sketch") throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a 3D shape, got a 2D sketch", "Extrude or revolve the sketch first.");
+    if (kind === "sketch" && have === "shape") throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a 2D sketch, got a 3D shape", "Use a 2D profile, such as rect(), circle2d() or polygon().");
+    if (have) throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be " + KIND_NAMES[kind] + ", got " + KIND_NAMES[have], KIND_HINTS[kind] || HAVE_HINTS[have]);
+    throw fail("DSL_BAD_ARGUMENT", (what || "argument") + " must be a " + (kind === "sketch" ? "sketch" : kind === "curve" || kind === "surface" ? kind : "shape") + ", got " + (x === null ? "null" : isArray(x) ? "an array" : typeof x), KIND_HINTS[kind]);
   }
   return id;
 }
 const sid = (x, what) => idOf(x, "shape", what);
 const kid = (x, what) => idOf(x, "sketch", what);
+const cid = (x, what) => idOf(x, "curve", what);
+const fid = (x, what) => idOf(x, "surface", what);
 
 // Flatten nested arrays, skip null/undefined/false, accept { shape } descriptors.
 function flat(xs) {
@@ -84,6 +97,7 @@ class Shape3 {
   // features
   fillet(r, query) { return S(H.fillet(sid(this), r, query || {})); }
   chamfer(d, query) { return S(H.chamfer(sid(this), d, query || {})); }
+  draft(angle, opts) { return S(H.draft(sid(this), angle, opts || {})); }
   shell(t, opts) { return S(H.shell(sid(this), t, opts || {})); }
   edges(query) { return H.edges(sid(this), query || {}); }
   // metadata
@@ -134,11 +148,58 @@ class Sketch2 {
   extrude(h, opts) { return S(H.skExtrude(kid(this), h, opts || {})); }
   revolve(deg) { return S(H.skRevolve(kid(this), deg === undefined ? 360 : deg)); }
   loftTo(other, h) { return S(H.loft([kid(this), kid(other, "loftTo profile")], [0, h])); }
+  place(opts) { return C(H.skPlace(kid(this), opts === undefined ? null : opts)); }
   onFace() { return NI("sketch.onFace")(); }
 }
 freeze(Sketch2);
 freeze(Sketch2.prototype);
 const K = (id) => new Sketch2(TOKEN, id);
+
+class Curve3 {
+  constructor(token, id) {
+    if (token !== TOKEN) throw new TypeError("curves cannot be constructed directly; use spline3d(), helix() or polyline3d()");
+    ids.set(this, id);
+    kinds.set(this, "curve");
+    freeze(this);
+  }
+  translate(x, y, z) { return C(H.cvTranslate(cid(this), vec(x, y, z))); }
+  rotate(axis, deg, pivot) {
+    if (typeof axis === "number") { const a = axis; axis = typeof deg === "string" || isArray(deg) ? deg : [0, 0, 1]; deg = a; }
+    return C(H.cvRotate(cid(this), axisOf(axis), deg, pivotOf(pivot)));
+  }
+  length() { return H.cvLength(cid(this)); }
+}
+freeze(Curve3);
+freeze(Curve3.prototype);
+const C = (id) => new Curve3(TOKEN, id);
+
+class Surface3 {
+  constructor(token, id) {
+    if (token !== TOKEN) throw new TypeError("surfaces cannot be constructed directly; use surface() or fill()");
+    ids.set(this, id);
+    kinds.set(this, "surface");
+    freeze(this);
+  }
+  translate(x, y, z) { return F(H.srTranslate(fid(this), vec(x, y, z))); }
+  rotate(axis, deg, pivot) {
+    if (typeof axis === "number") { const a = axis; axis = typeof deg === "string" || isArray(deg) ? deg : [0, 0, 1]; deg = a; }
+    return F(H.srRotate(fid(this), axisOf(axis), deg, pivotOf(pivot)));
+  }
+  mirror(normal) { return F(H.srMirror(fid(this), normal === undefined ? [1, 0, 0] : axisOf(normal), [0, 0, 0])); }
+  mirrorThrough(point, normal) { return F(H.srMirror(fid(this), axisOf(normal), point)); }
+  area() { return H.srArea(fid(this)); }
+  thicken(t) { return S(H.thicken(fid(this), t)); }
+}
+freeze(Surface3);
+freeze(Surface3.prototype);
+const F = (id) => new Surface3(TOKEN, id);
+function sweepOpts(o) {
+  if (o === undefined || o === null) return null;
+  if (typeof o !== "object" || isArray(o)) return o;
+  const out = {};
+  for (const key of Object.keys(o)) out[key] = key === "guide" && o.guide !== undefined && o.guide !== null ? cid(o.guide, "sweep guide") : o[key];
+  return out;
+}
 
 class PathBuilder {
   #cmds = [];
@@ -208,8 +269,24 @@ const api = {
   polygon: (points) => K(H.polygon(points)),
   path: () => new PathBuilder(),
   text2d: NI("text2d"),
-  spline2d: NI("spline2d"),
-  loft: (profiles, heights) => S(H.loft(flat([profiles]).map((p) => kid(p, "loft profile")), heights)),
+  spline2d: (points, opts) => K(H.spline2d(points, opts === undefined ? null : opts)),
+  spline3d: (points, opts) => C(H.spline3d(points, opts === undefined ? null : opts)),
+  helix: (radius, pitch, height, opts) => C(H.helix(radius, pitch, height, opts === undefined ? null : opts)),
+  polyline3d: (points) => C(H.polyline3d(points)),
+  sweep: (profile, path, opts) => S(H.sweep(kid(profile, "sweep profile"), cid(path, "sweep path"), sweepOpts(opts))),
+  surface: (rows) => F(H.surface(rows)),
+  fill: (boundary) => F(H.fill(cid(boundary, "fill boundary"))),
+  sew: (...surfaces) => S(H.sew(flat(surfaces).map((s) => fid(s, "sew surface")))),
+  thicken: (s, t) => S(H.thicken(fid(s, "thicken surface"), t)),
+  loft: (profiles, second) => {
+    const list = flat([profiles]);
+    if (isArray(second)) {
+      for (const p of list) if (kinds.get(p) === "curve") throw fail("DSL_BAD_ARGUMENT", "loft: placed sections carry their own position, so give no heights", "loft([a, b]) with placed sections, or loft([sketchA, sketchB], [0, 20]) with sketches.");
+      return S(H.loft(list.map((p) => kid(p, "loft profile")), second));
+    }
+    for (const p of list) if (kinds.get(p) === "sketch") throw fail("DSL_BAD_ARGUMENT", "loft of sketches needs their heights, or placed sections", "Give heights, loft([a, b], [0, 20]), or place each profile: a.place({ origin: [0, 0, 20] }).");
+    return S(H.loftSections(list.map((p) => cid(p, "loft section")), second === undefined ? null : second));
+  },
   union: union,
   difference: difference,
   intersection: intersection,
@@ -218,6 +295,7 @@ const api = {
   intersection2d: (a, ...rest) => sk(a, "intersection2d() argument").intersect(...rest),
   fillet: (s, r, q) => sh(s, "fillet() shape").fillet(r, q),
   chamfer: (s, d, q) => sh(s, "chamfer() shape").chamfer(d, q),
+  draft: (s, a, o) => sh(s, "draft() shape").draft(a, o),
   translate: (s, x, y, z) => sh(s).translate(x, y, z),
   rotate: (s, axis, deg, pivot) => sh(s).rotate(axis, deg, pivot),
   volume: (s) => sh(s).volume(),
@@ -239,13 +317,18 @@ const api = {
 for (const k of Object.keys(api)) defineProperty(g, k, { value: api[k], writable: false, enumerable: false, configurable: false });
 
 // The script's return value as plain data: { parts: [{ id, name, color, key }], extra }.
+function notReturnable(where, x) {
+  if (kinds.get(x) === "curve") return fail("DSL_BAD_RETURN", where + " is a curve", "A curve is a path: sweep a profile along it, sweep(profile, curve), and return the solid.");
+  if (kinds.get(x) === "surface") return fail("DSL_BAD_RETURN", where + " is a surface", "Return solids: thicken the surface, s.thicken(2), or sew surfaces into a closed solid, sew(a, b, ...).");
+  return fail("DSL_BAD_RETURN", where + " is a 2D sketch", "Return 3D shapes: extrude or revolve sketches first.");
+}
 function part(x, key, where) {
   if (ids.has(x)) {
-    if (kinds.get(x) !== "shape") throw fail("DSL_BAD_RETURN", where + " is a 2D sketch", "Return 3D shapes: extrude or revolve sketches first.");
+    if (kinds.get(x) !== "shape") throw notReturnable(where, x);
     return { id: ids.get(x), name: null, color: null, key: key };
   }
   if (x && typeof x === "object" && ids.has(x.shape)) {
-    if (kinds.get(x.shape) !== "shape") throw fail("DSL_BAD_RETURN", where + ".shape is a 2D sketch", "Return 3D shapes: extrude or revolve sketches first.");
+    if (kinds.get(x.shape) !== "shape") throw notReturnable(where + ".shape", x.shape);
     const name = x.name === undefined || x.name === null ? null : String(x.name);
     const color = typeof x.color === "string" || isArray(x.color) ? x.color : null;
     return { id: ids.get(x.shape), name: name, color: color, key: key };

@@ -2,19 +2,19 @@
 // objects), checks it, runs the kernel through Solids/Sketches/Library, and returns a new id
 // or plain data. Kernel failures leave as errors with code KERNEL_<code>, elements and hint.
 import type { ParamValue, Vec3 } from "@open3dj/schemas";
-import type { KernelAdapter } from "@open3dj/kernel";
+import type { KernelAdapter, ShapeHandle } from "@open3dj/kernel";
 import type { GuestValue, HostFunction } from "@open3dj/sandbox";
 import * as B from "brepjs";
 import { DslError, badArgument, guard } from "./errors.ts";
 import { Library, fastener } from "./lib.ts";
 import type { LibShape } from "./lib.ts";
-import { normalize, parseColor } from "./math.ts";
+import { normalize, parseColor, rotatePoint, sub } from "./math.ts";
 import { matchEdges, parseEdgeQuery } from "./queries.ts";
 import { nameElement } from "./refs.ts";
-import { Sketches, drawPath } from "./sketch.ts";
+import { Sketches, drawPath, profileFrame } from "./sketch.ts";
 import { Solids } from "./solid.ts";
-import { dir3, ids, int, nonNeg, num, obj, optNum, pos, str, vec2, vec3 } from "./state.ts";
-import type { ConnectorFrame, ParamSpec, RunState, SketchEntry, SolidEntry } from "./state.ts";
+import { describe, dir3, ids, int, nonNeg, num, obj, optNum, pos, str, vec2, vec3 } from "./state.ts";
+import type { ConnectorFrame, CurveEntry, ParamSpec, RunState, SketchEntry, SolidEntry, SurfaceEntry } from "./state.ts";
 
 export interface HostParts {
   solids: Solids;
@@ -26,9 +26,15 @@ export function hostFunctions(kernel: KernelAdapter, state: RunState, parts: Hos
   const { solids, sketches, library } = parts;
   const shape = (id: GuestValue | undefined, what?: string) => state.shape(id ?? null, what);
   const sketch = (id: GuestValue | undefined, what?: string) => state.sketch(id ?? null, what);
-  const put = (e: SolidEntry | SketchEntry) => state.add(e);
+  const put = (e: SolidEntry | SketchEntry | CurveEntry | SurfaceEntry) => state.add(e);
   const solidOf = (handle: SolidEntry["handle"], extra: Partial<SolidEntry> = {}) => state.solid(handle, extra);
   const fromLib = (s: LibShape) => solidOf(s.handle, s.connectors ? { connectors: s.connectors } : {});
+  /** A curve entry for a wire, with where its path starts and its direction there. */
+  const curveOf = (wire: ShapeHandle): CurveEntry => {
+    const first = kernel.subShapes(wire, "edge")[0]!;
+    const at = kernel.curveAt(first, 0);
+    return { kind: "curve", wire, start: at.point, dir: at.tangent };
+  };
 
   const fns: Record<string, (...a: GuestValue[]) => GuestValue> = {
     // ---- parameters -------------------------------------------------------------------
@@ -89,6 +95,101 @@ export function hostFunctions(kernel: KernelAdapter, state: RunState, parts: Hos
       if (!Array.isArray(points)) throw badArgument("polygon needs a list of [x, y] points");
       return put(sketches.polygon(points.map((p, i) => vec2(p, `polygon point ${i}`))));
     },
+    spline2d: (points, opts) => {
+      if (!Array.isArray(points)) throw badArgument("spline2d needs a list of [x, y] points", "Pass the points as [[x, y], [x, y], ...].");
+      const o = obj(opts, "spline2d options");
+      for (const key of Object.keys(o)) {
+        if (key !== "closed" && key !== "tangents") throw badArgument(`spline2d: unknown option "${key}"`, "The options are closed (true or false) and tangents ([[x, y], [x, y]]).");
+      }
+      let tangents: [[number, number], [number, number]] | undefined;
+      const t = o["tangents"];
+      if (t !== undefined && t !== null) {
+        if (!Array.isArray(t) || t.length !== 2) throw badArgument("spline2d tangents must be [[x, y], [x, y]]: the directions at the first and the last point", "For example tangents: [[0, 1], [0, -1]] leaves straight up and arrives straight down.");
+        tangents = [vec2(t[0], "spline2d start tangent"), vec2(t[1], "spline2d end tangent")];
+        for (const [end, d] of [["start", tangents[0]], ["end", tangents[1]]] as const) {
+          if (Math.hypot(d[0], d[1]) === 0) throw badArgument(`spline2d ${end} tangent must not be zero`, "A tangent is a direction such as [1, 0]; only its direction counts.");
+        }
+      }
+      return put(sketches.spline(points.map((p, i) => vec2(p, `spline2d point ${i}`)), { closed: !!o["closed"], tangents }));
+    },
+    // ---- 3D curves: paths and guides for sweep (#78) ----------------------------------
+    spline3d: (points, opts) => {
+      if (!Array.isArray(points)) throw badArgument("spline3d needs a list of [x, y, z] points", "Pass the points as [[x, y, z], [x, y, z], ...].");
+      const o = obj(opts, "spline3d options");
+      onlyKeys("spline3d", o, ["closed", "tangents"], "The options are closed (true or false) and tangents ([[x, y, z], [x, y, z]]).");
+      const closed = !!o["closed"];
+      const t = o["tangents"];
+      if (closed && t !== undefined && t !== null) throw badArgument("spline3d tangents need an open curve: a closed curve has no ends", "Remove tangents, or drop closed: true.");
+      const pts = distinctInARow(points.map((p, i) => vec3(p, `spline3d point ${i}`)));
+      if (closed && pts.length > 1 && Math.hypot(...sub(pts[0]!, pts.at(-1)!)) < 1e-6) pts.pop();
+      if (pts.length < (closed ? 3 : 2)) throw badArgument(`spline3d needs at least ${closed ? 3 : 2} distinct points, got ${pts.length}`, "Give more points.");
+      let tangents: { startTangent: Vec3; endTangent: Vec3 } | { periodic: boolean } = { periodic: closed };
+      if (t !== undefined && t !== null) {
+        if (!Array.isArray(t) || t.length !== 2) throw badArgument("spline3d tangents must be [[x, y, z], [x, y, z]]: the directions at the first and the last point");
+        tangents = { startTangent: dir3(t[0], "spline3d start tangent"), endTangent: dir3(t[1], "spline3d end tangent") };
+      }
+      return put(curveOf(kernel.wire([kernel.splineEdge(pts, tangents)])));
+    },
+    helix: (r, p, h, opts) => {
+      const o = obj(opts, "helix options");
+      onlyKeys("helix", o, ["leftHanded"], "The only option is leftHanded (true or false).");
+      const wire = kernel.helix({ origin: [0, 0, 0], dir: [0, 0, 1] }, pos(r, "helix radius"), pos(p, "helix pitch"), pos(h, "helix height"), { leftHanded: !!o["leftHanded"] });
+      return put(curveOf(wire));
+    },
+    polyline3d: (points) => {
+      if (!Array.isArray(points)) throw badArgument("polyline3d needs a list of [x, y, z] points", "Pass the points as [[x, y, z], [x, y, z], ...].");
+      const pts = distinctInARow(points.map((p, i) => vec3(p, `polyline3d point ${i}`)));
+      if (pts.length < 2) throw badArgument(`polyline3d needs at least 2 distinct points, got ${pts.length}`, "Give the corners of the path in order.");
+      return put(curveOf(kernel.wire(pts.slice(1).map((q, i) => kernel.lineEdge(pts[i]!, q)))));
+    },
+    cvTranslate: (id, v) => {
+      const c = state.curve(id);
+      const d = vec3(v, "translation");
+      return put({ kind: "curve", wire: kernel.translate(c.wire, d), start: [c.start[0] + d[0], c.start[1] + d[1], c.start[2] + d[2]], dir: c.dir });
+    },
+    cvRotate: (id, axis, deg, pivot) => {
+      const c = state.curve(id);
+      const [a, angle, at] = [dir3(axis, "rotation axis"), num(deg, "rotation angle"), vec3(pivot ?? [0, 0, 0], "pivot")];
+      return put({ kind: "curve", wire: kernel.rotate(c.wire, angle, { origin: at, dir: a }), start: rotatePoint(c.start, a, angle, at), dir: rotatePoint(c.dir, a, angle) });
+    },
+    cvLength: (id) => kernel.length(state.curve(id).wire),
+    sweep: (profile, path, opts) => {
+      const o = obj(opts, "sweep options");
+      onlyKeys("sweep", o, ["orient", "up", "guide", "corners"], "The options are orient, up, guide and corners.");
+      const hasGuide = o["guide"] !== undefined && o["guide"] !== null;
+      const orient = o["orient"] === undefined || o["orient"] === null ? (hasGuide ? "guide" : "fixed") : o["orient"];
+      if (orient !== "fixed" && orient !== "frenet" && orient !== "up" && orient !== "guide") throw badArgument(`sweep orient must be fixed, frenet, up or guide, got ${describe(orient)}`, "fixed (the default) keeps the profile from twisting; frenet follows the path's bend; up keeps a direction up; guide turns towards a guide curve.");
+      if (orient === "guide" && !hasGuide) throw badArgument("sweep orient 'guide' needs a guide curve", "For example { orient: 'guide', guide: helix(5, 80, 20) }.");
+      if (orient !== "guide" && hasGuide) throw badArgument(`sweep guide only works with orient 'guide', not '${orient}'`, "Drop orient, or set it to 'guide'.");
+      const corners = o["corners"] === undefined || o["corners"] === null ? "right" : o["corners"];
+      if (corners !== "right" && corners !== "round") throw badArgument(`sweep corners must be right or round, got ${describe(corners)}`, "right (the default) mitres a sharp corner of the path; round turns the profile about it.");
+      const up = o["up"] === undefined || o["up"] === null ? ([0, 0, 1] as Vec3) : dir3(o["up"], "sweep up");
+      const guide = hasGuide ? state.curve(o["guide"]!, "sweep guide").wire : undefined;
+      return solidOf(sketches.sweep(sketch(profile, "sweep profile"), state.curve(path, "sweep path"), { orient, up, corners, ...(guide !== undefined ? { guide } : {}) }));
+    },
+    // ---- surfaces (#78) -------------------------------------------------------------------
+    surface: (rows) => {
+      if (!Array.isArray(rows) || rows.length < 2 || !rows.every((r) => Array.isArray(r))) throw badArgument("surface needs rows of [x, y, z] points: [[p, p, ...], [p, p, ...], ...]", "Give at least 2 rows of at least 2 points, every row the same length.");
+      const cols = (rows[0] as GuestValue[]).length;
+      if (cols < 2 || rows.some((r) => (r as GuestValue[]).length !== cols)) throw badArgument("surface needs every row the same length, with at least 2 points", "A grid of points: rows[i][j], for example 3 rows of 3 points.");
+      const grid = rows.map((r, i) => (r as GuestValue[]).map((p, j) => vec3(p, `surface point [${i}][${j}]`)));
+      return put({ kind: "surface", handle: kernel.surfaceGrid(grid) });
+    },
+    fill: (curve) => put({ kind: "surface", handle: kernel.fill(state.curve(curve, "fill boundary").wire) }),
+    sew: (surfaces) => {
+      const faces = ids(surfaces, "sew surfaces").map((s) => state.surface(s, "sew surface").handle);
+      if (faces.length === 0) throw badArgument("sew needs at least one surface", "For example sew(top, bottom).");
+      return solidOf(kernel.sew(faces.flatMap((f) => (kernel.shapeType(f) === "face" ? [f] : kernel.subShapes(f, "face")))));
+    },
+    thicken: (surface, t) => {
+      const thickness = num(t, "thickness");
+      if (thickness === 0) throw badArgument("thicken: the thickness must not be 0", "A positive thickness grows along the surface normal, a negative one against it.");
+      return solidOf(kernel.thicken(state.surface(surface, "thicken surface").handle, thickness));
+    },
+    srTranslate: (id, v) => put({ kind: "surface", handle: kernel.translate(state.surface(id).handle, vec3(v, "translation")) }),
+    srRotate: (id, axis, deg, pivot) => put({ kind: "surface", handle: kernel.rotate(state.surface(id).handle, num(deg, "rotation angle"), { origin: vec3(pivot ?? [0, 0, 0], "pivot"), dir: dir3(axis, "rotation axis") }) }),
+    srMirror: (id, n, at) => put({ kind: "surface", handle: kernel.mirror(state.surface(id).handle, { origin: vec3(at ?? [0, 0, 0], "mirror point"), normal: dir3(n, "mirror normal") }) }),
+    srArea: (id) => kernel.area(state.surface(id).handle),
     path: (cmds) => {
       if (!Array.isArray(cmds)) throw badArgument("path(): malformed command list");
       return put(sketches.drawing(drawPath(cmds)));
@@ -120,6 +221,23 @@ export function hostFunctions(kernel: KernelAdapter, state: RunState, parts: Hos
       if (angle === 0 || Math.abs(angle) > 360) throw badArgument(`revolve angle must be in (0, 360], got ${angle}`);
       return solidOf(sketches.revolve(sketch(id), angle));
     },
+    skPlace: (id, opts) => {
+      const o = obj(opts, "place options");
+      onlyKeys("place", o, ["origin", "normal", "up"], "The options are origin ([x, y, z]), normal (the plane's normal) and up (where the sketch's +Y points).");
+      const origin = o["origin"] === undefined || o["origin"] === null ? ([0, 0, 0] as Vec3) : vec3(o["origin"], "place origin");
+      const normal = o["normal"] === undefined || o["normal"] === null ? ([0, 0, 1] as Vec3) : dir3(o["normal"], "place normal");
+      const up = o["up"] === undefined || o["up"] === null ? ([0, 0, 1] as Vec3) : dir3(o["up"], "place up");
+      return put(curveOf(kernel.place(sketches.outerWire(sketch(id), "place"), profileFrame(origin, normal, up))));
+    },
+    loftSections: (sections, opts) => {
+      const o = obj(opts, "loft options");
+      onlyKeys("loft", o, ["ruled", "start", "end"], "The options are ruled (true or false), start and end (points the loft begins or ends in).");
+      const wires = ids(sections, "loft sections").map((s) => state.curve(s, "loft section").wire);
+      const start = o["start"] === undefined || o["start"] === null ? undefined : vec3(o["start"], "loft start");
+      const end = o["end"] === undefined || o["end"] === null ? undefined : vec3(o["end"], "loft end");
+      if (wires.length + (start ? 1 : 0) + (end ? 1 : 0) < 2 || wires.length === 0) throw badArgument("loft needs at least 2 sections, or a section and a start or end point", "For example loft([a, b]), or loft([a], { end: [0, 0, 30] }) for a nose.");
+      return solidOf(kernel.loft(wires, { solid: true, ruled: !!o["ruled"], ...(start ? { start } : {}), ...(end ? { end } : {}) }));
+    },
     loft: (profiles, heights) => {
       const ps = ids(profiles, "loft profiles").map((p) => sketch(p, "loft profile"));
       if (ps.length < 2) throw badArgument("loft needs at least 2 profiles");
@@ -148,6 +266,15 @@ export function hostFunctions(kernel: KernelAdapter, state: RunState, parts: Hos
     fillet: (id, r, q) => put(solids.fillet(shape(id), pos(r, "fillet radius"), parseEdgeQuery(q))),
     chamfer: (id, d, q) => put(solids.chamfer(shape(id), pos(d, "chamfer size"), parseEdgeQuery(q))),
     chamferBottomEdges: (id, d) => put(solids.chamferBottomEdges(shape(id), pos(d, "chamferBottomEdges size"))),
+    draft: (id, angle, opts) => {
+      const o = obj(opts, "draft options");
+      onlyKeys("draft", o, ["pull", "neutral"], "draft takes { pull, neutral }: the mould's pull direction and a point on the neutral plane.");
+      const a = num(angle, "draft angle");
+      if (a === 0 || Math.abs(a) > 45) throw badArgument(`draft angle must be between -45 and 45 degrees and not 0, got ${a}`, "Moulded walls take 0.5 to 3 degrees; textured walls more.");
+      const pull = o["pull"] === undefined ? ([0, 0, 1] as Vec3) : dir3(o["pull"], "draft pull");
+      const neutral = o["neutral"] === undefined ? ([0, 0, 0] as Vec3) : vec3(o["neutral"], "draft neutral");
+      return put(solids.draft(shape(id), a, pull, neutral));
+    },
     shell: (id, t, opts) => {
       const o = obj(opts, "shell options");
       const thickness = num(t, "shell thickness");
@@ -247,6 +374,21 @@ export function hostFunctions(kernel: KernelAdapter, state: RunState, parts: Hos
 
   // Every function converts kernel failures; the op name is the DSL entry the user called.
   return Object.fromEntries(Object.entries(fns).map(([name, fn]) => [name, (...args: GuestValue[]) => guard(opName(name), () => fn(...args))]));
+}
+
+/** Refuse an option key the entry does not know, so a typo is never silently ignored. */
+function onlyKeys(entry: string, o: Record<string, GuestValue>, known: string[], hint: string): void {
+  for (const key of Object.keys(o)) if (!known.includes(key)) throw badArgument(`${entry}: unknown option "${key}"`, hint);
+}
+
+/** The points without repeats in a row (closer than 1e-6 mm, where the kernel refuses them). */
+function distinctInARow(points: Vec3[]): Vec3[] {
+  const out: Vec3[] = [];
+  for (const p of points) {
+    const q = out.at(-1);
+    if (!q || Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) >= 1e-6) out.push(p);
+  }
+  return out;
 }
 
 function opName(fn: string): string {

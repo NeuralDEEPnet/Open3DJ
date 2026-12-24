@@ -247,6 +247,11 @@ export class Solids {
     return this.derive(e, this.kernel.chamfer(e.handle, this.edges(e, q, "chamfer"), d));
   }
 
+  /** Taper every wall along the pull by angle degrees about the neutral plane through neutral (kernel draft). */
+  draft(e: SolidEntry, angle: number, pull: Vec3, neutral: Vec3): SolidEntry {
+    return this.derive(e, this.kernel.draft(e.handle, angle, { pull, neutral }));
+  }
+
   /**
    * The FDM "elephant's foot" chamfer: chamfer every edge that lies at the shape's lowest Z.
    * Like the 3dj entry, it warns instead of failing: when no edge lies there (a sphere) or the
