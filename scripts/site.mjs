@@ -23,7 +23,7 @@ const examples = gallery
   });
 if (examples.length === 0) throw new Error("no examples found under ## Gallery in examples/README.md");
 
-rmSync(join(out, "img"), { recursive: true, force: true });
+rmSync(join(out, "img"), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 mkdirSync(join(out, "img"), { recursive: true });
 copyFileSync(join(root, "docs", "images", "viewer-enclosure.png"), join(out, "img", "viewer.png"));
 copyFileSync(join(root, "packages", "viewer", "web", "icon.svg"), join(out, "icon.svg"));

@@ -18,6 +18,6 @@ test("the site build writes one page with every example drawing and no broken lo
       assert.ok(existsSync(join(out, src ?? "")), `broken link ${src}`);
     }
   } finally {
-    rmSync(out, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
