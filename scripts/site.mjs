@@ -1,9 +1,12 @@
-// Builds the static project page into dist/ (or the folder given as the first argument).
-// Plain JavaScript with no dependencies, so it runs on whatever Node the host provides.
+// Builds the static site into dist/ (or the folder given as the first argument): the project
+// page, and play/, where the viewer and the engine run in the visitor's browser. Needs
+// Node 24 and `npm ci`; no bundler and no new dependencies.
 // The gallery comes from examples/README.md, so the page cannot drift from the examples.
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { viewerAssets, viewerPage } from "../packages/viewer/src/index.ts";
+import { copyModules, published } from "./play-modules.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = resolve(process.argv[2] ?? join(root, "dist"));
@@ -29,10 +32,47 @@ copyFileSync(join(root, "docs", "images", "viewer-enclosure.png"), join(out, "im
 copyFileSync(join(root, "packages", "viewer", "web", "icon.svg"), join(out, "icon.svg"));
 for (const { name } of examples) copyFileSync(join(root, "examples", name, "drawing.png"), join(out, "img", `${name}.png`));
 
+// ---- the playground: play/ --------------------------------------------------------------
+
+const play = join(out, "play");
+rmSync(play, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+const put = (from, to) => {
+  mkdirSync(dirname(join(play, to)), { recursive: true });
+  copyFileSync(from, join(play, to));
+};
+for (const [to, { file }] of viewerAssets()) put(file, to);
+put(join(root, "scripts", "play", "playground.js"), "playground.js");
+put(join(root, "scripts", "play", "play.css"), "play.css");
+for (const { name } of examples) put(join(root, "examples", name, `${name}.o3j.js`), `examples/${name}.o3j.js`);
+writeFileSync(join(play, "examples.json"), JSON.stringify(examples.map((e) => e.name)));
+
+const used = copyModules(root, "scripts/play/engine.js", join(play, "m"));
+if (published("scripts/play/engine.js") !== "scripts/play/engine.js") throw new Error("the worker path moved");
+
+// The playground hands visitors third-party code, so their licence texts go with it.
+const packages = [...new Set(used.map((f) => /^node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(f)?.[1]).filter(Boolean)), "three"];
+const licences = packages.map((name) => {
+  const dir = join(root, "node_modules", name);
+  const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+  const file = readdirSync(dir).find((f) => /^(licen[cs]e|copying)/i.test(f));
+  return `${name} ${pkg.version} (${pkg.license})\n\n${file ? readFileSync(join(dir, file), "utf8") : `Source and licence: https://www.npmjs.com/package/${name}`}`;
+});
+licences.push("Open CASCADE Technology (LGPL-2.1 with the Open CASCADE exception) is inside occt-wasm.wasm, a separate file that the page loads.\nSource and licence: https://dev.opencascade.org and https://www.npmjs.com/package/occt-wasm");
+licences.unshift(readFileSync(join(root, "LICENSE"), "utf8"));
+writeFileSync(join(play, "LICENSES.txt"), licences.join(`\n\n${"-".repeat(72)}\n\n`));
+
+// The viewer's own page, with the playground loaded in front of the viewer.
+const mainTag = '<script type="module" src="app/main.js"></script>';
+const viewer = viewerPage("playground").html;
+if (!viewer.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
+writeFileSync(join(play, "index.html"), viewer.replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
+
+// ---- the project page -------------------------------------------------------------------
+
 const cards = examples
   .map(
-    ({ name, text }) => `<figure><img src="img/${name}.png" alt="Four-view drawing of the ${name} example" loading="lazy">
-<figcaption><h3>${escape(name)}</h3><p>${inline(text)}</p></figcaption></figure>`,
+    ({ name, text }) => `<figure><a href="play/?example=${name}"><img src="img/${name}.png" alt="Four-view drawing of the ${name} example. Open it in the playground." loading="lazy"></a>
+<figcaption><h3><a href="play/?example=${name}">${escape(name)}</a></h3><p>${inline(text)}</p></figcaption></figure>`,
   )
   .join("\n");
 
@@ -55,6 +95,8 @@ h1{font-size:clamp(2.6rem,8vw,4.8rem);line-height:1;letter-spacing:-.03em;margin
 h2{margin:56px 0 16px;border-top:1px solid var(--line);padding-top:24px}
 .lead{font-size:1.3rem;max-width:36ch;color:var(--dim)}
 .button{display:inline-block;margin:24px 0 32px;padding:12px 22px;background:var(--accent);color:#04121a;border-radius:6px;font-weight:600;text-decoration:none}
+.button.second{margin-left:8px;background:none;color:var(--accent);border:1px solid var(--line)}
+.hint{color:var(--dim);font-size:.95rem;max-width:62ch;margin:-12px 0 28px}
 img{display:block;width:100%;height:auto}
 .shot{border:1px solid var(--line);border-radius:10px}
 pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px;overflow-x:auto}
@@ -70,17 +112,20 @@ footer{color:var(--dim);border-top:1px solid var(--line);margin-top:56px}
 <header>
 <h1>Open3DJ</h1>
 <p class="lead">Open-source CAD that AI agents and people use to design precise, checked parts and assemblies, on your own computer.</p>
-<a class="button" href="${repo}">Get it on GitHub</a>
-<img class="shot" src="img/viewer.png" alt="The Open3DJ viewer showing the enclosure example">
+<a class="button" href="play/">Try it in your browser</a>
+<a class="button second" href="${repo}">Get it on GitHub</a>
+<p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer; your scripts are not uploaded. The first visit loads about 22 MB.</p>
+<a href="play/"><img class="shot" src="img/viewer.png" alt="The Open3DJ viewer showing the enclosure example. Open the playground."></a>
 </header>
 <main>
-<h2>Try it</h2>
-<p>You need Node.js 24 and git. Open3DJ is an early version and runs from a clone.</p>
+<h2>Run it on your computer</h2>
+<p>The installed version adds the command line, project revisions, live reload and the MCP server that AI agents use. You need Node.js 24 and git. Open3DJ is an early version and runs from a clone.</p>
 <pre>git clone ${repo}.git
 cd Open3DJ
 npm ci
 npx open3dj view examples/enclosure/enclosure.o3j.js</pre>
 <h2>Examples</h2>
+<p class="hint" style="margin:0 0 20px">Each one opens in the playground.</p>
 <div class="grid">
 ${cards}
 </div>

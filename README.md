@@ -25,7 +25,9 @@ Not yet: there is no desktop app. Nothing is published to npm (the name is pendi
 
 ### Try it
 
-You need [Node.js 24](https://nodejs.org) and git.
+**In the browser, with nothing to install:** [open3dj.neuraldeep.net](https://open3dj.neuraldeep.net). The viewer, the script sandbox and the geometry kernel run in your browser. Change a dimension or edit a script, then download STEP, STL, 3MF or GLB. The first visit loads about 22 MB. `npm run build` makes the site in `dist/` (see `scripts/site.mjs` and `scripts/play/`). The command line, project revisions and the MCP server need the local install.
+
+**On your computer:** you need [Node.js 24](https://nodejs.org) and git.
 
 ```sh
 git clone https://github.com/NeuralDEEPnet/Open3DJ.git
