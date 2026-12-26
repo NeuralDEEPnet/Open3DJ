@@ -1,6 +1,8 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
 // viewer runs unchanged and nothing leaves this computer.
+import { connect, designTurn } from "./m/scripts/play/llm.js";
+
 const realFetch = window.fetch.bind(window);
 const examples = await (await realFetch("examples.json")).json();
 const wanted = new URLSearchParams(location.search).get("example");
@@ -91,10 +93,90 @@ const code = el("textarea", { id: "play-code", spellcheck: false, ariaLabel: "Op
 const runButton = el("button", { type: "button", id: "play-run", textContent: "Run script (Ctrl+Enter)" });
 const status = el("p", { id: "play-status", role: "status" });
 const downloads = el("div", { className: "row" });
+// ---- prompting with the visitor's own key -----------------------------------------------
+
+const ask_ = el("textarea", { id: "play-ask", ariaLabel: "Describe what to build", placeholder: "A wall hook for a 30 mm rail, two M4 screw holes..." });
+const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: "sk-ant-..." });
+const models = el("select", { id: "play-model", ariaLabel: "Model", disabled: true });
+const send = el("button", { type: "button", textContent: "Build it" });
+const stop = el("button", { type: "button", textContent: "Stop", disabled: true });
+const copy = el("button", { type: "button", textContent: "Copy for another AI" });
+const reply = el("p", { id: "play-reply", role: "log" });
+const prompting = el(
+  "div",
+  { id: "play-prompt" },
+  el("label", {}, "Describe what to build", ask_),
+  el("div", { className: "row" }, send, stop, copy),
+  el("label", {}, "Your Claude API key", key),
+  models,
+  el("p", { className: "muted", textContent: "Your request and the script go from this tab to api.anthropic.com, billed to your key. The key is not saved and never reaches our servers." }),
+  reply,
+);
+
+let api;
+let listed = [];
+let abort;
+const history_ = [];
+const docs = async () => (await realFetch("dsl.md")).text();
+
+key.addEventListener("change", async () => {
+  api = undefined;
+  models.disabled = true;
+  if (!key.value.trim()) return;
+  try {
+    const next = connect(key.value.trim());
+    listed = await next.models();
+    models.replaceChildren(...listed.map((m) => el("option", { value: m.id, textContent: m.display_name })));
+    models.disabled = false;
+    api = next;
+    reply.textContent = "Key accepted. Pick a model and describe your part.";
+  } catch (e) {
+    reply.textContent = e.message;
+  }
+});
+
+send.addEventListener("click", async () => {
+  if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
+  if (!api) return void (reply.textContent = "Add your Claude API key below, or use Copy for another AI.");
+  abort = new AbortController();
+  send.disabled = true;
+  stop.disabled = false;
+  reply.textContent = "";
+  try {
+    const end = await designTurn({
+      client: api.client,
+      model: listed.find((m) => m.id === models.value),
+      docs: await docs(),
+      history: history_,
+      request: ask_.value.trim(),
+      script: code.value,
+      signal: abort.signal,
+      say: (text) => (reply.textContent += text),
+      build: (source) => {
+        code.value = source;
+        return runEdited();
+      },
+    });
+    if (end !== "done") reply.textContent += ` (stopped: ${end})`;
+  } catch (e) {
+    reply.textContent = abort.signal.aborted ? "Stopped." : api.client.redact(e.message);
+  } finally {
+    send.disabled = false;
+    stop.disabled = true;
+  }
+});
+stop.addEventListener("click", () => abort?.abort());
+copy.addEventListener("click", async () => {
+  const want = ask_.value.trim() || "(describe your part here)";
+  await navigator.clipboard.writeText(`Write one Open3DJ script for this request: ${want}\nReturn only the script. Units are mm, Z is up.\n\n${await docs()}`);
+  reply.textContent = "Copied. Paste it into any AI chat, then paste the script it returns into Edit the script.";
+});
+
 const panel = el(
   "details",
   { id: "play", open: true },
   el("summary", { textContent: "Playground" }),
+  prompting,
   el("label", {}, "Example", picker),
   sliders,
   el("details", { id: "play-editor" }, el("summary", { textContent: "Edit the script" }), code, runButton),
@@ -153,7 +235,9 @@ function build(change = {}) {
       status.className = "bad";
     }
     emit("run", run);
+    return result;
   });
+  return building;
 }
 
 async function download(format) {
@@ -191,7 +275,7 @@ function runEdited() {
   sliders.replaceChildren(...controls(script));
   // Values for parameters the edited script no longer has would only raise warnings.
   params = Object.fromEntries(Object.entries(params).filter(([k]) => script.includes(`"${k}"`)));
-  build();
+  return build();
 }
 
 picker.addEventListener("change", () => open(picker.value));

@@ -43,10 +43,11 @@ const put = (from, to) => {
 for (const [to, { file }] of viewerAssets()) put(file, to);
 put(join(root, "scripts", "play", "playground.js"), "playground.js");
 put(join(root, "scripts", "play", "play.css"), "play.css");
+put(join(root, "docs", "DSL.md"), "dsl.md");
 for (const { name } of examples) put(join(root, "examples", name, `${name}.o3j.js`), `examples/${name}.o3j.js`);
 writeFileSync(join(play, "examples.json"), JSON.stringify(examples.map((e) => e.name)));
 
-const used = copyModules(root, "scripts/play/engine.js", join(play, "m"));
+const used = [...copyModules(root, "scripts/play/engine.js", join(play, "m")), ...copyModules(root, "scripts/play/llm.js", join(play, "m"))];
 if (published("scripts/play/engine.js") !== "scripts/play/engine.js") throw new Error("the worker path moved");
 
 // The playground hands visitors third-party code, so their licence texts go with it.
@@ -65,7 +66,7 @@ writeFileSync(join(play, "LICENSES.txt"), licences.join(`\n\n${"-".repeat(72)}\n
 const mainTag = '<script type="module" src="app/main.js"></script>';
 const viewer = viewerPage("playground").html;
 if (!viewer.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
-writeFileSync(join(play, "index.html"), viewer.replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
+writeFileSync(join(play, "index.html"), viewer.replace("<head>", `<head>\n<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data: https://api.anthropic.com">`).replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
 
 // ---- the project page -------------------------------------------------------------------
 
