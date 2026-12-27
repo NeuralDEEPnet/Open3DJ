@@ -256,7 +256,7 @@ function controls(source) {
     input.value = params[label] ?? value;
     const shown = el("output", { textContent: input.value });
     input.addEventListener("input", () => (shown.textContent = input.value));
-    input.addEventListener("change", () => build({ [label]: Number(input.value) }));
+    input.addEventListener("change", () => settle({ [label]: Number(input.value) }));
     out.push(el("label", {}, el("span", {}, label, shown), input));
   }
   for (const [, label, value, list] of source.matchAll(/Param\.choice\(\s*"([^"]+)",\s*"([^"]*)",\s*\[([^\]]*)\]/g)) {
@@ -268,8 +268,17 @@ function controls(source) {
   return out;
 }
 
+// A slider rebuilds once its value settles, so a run of arrow-key presses is one build.
+let settling;
+function settle(change) {
+  Object.assign(params, change);
+  clearTimeout(settling);
+  settling = setTimeout(() => build(), 300);
+}
+
 let building = Promise.resolve();
 function build(change = {}) {
+  clearTimeout(settling);
   Object.assign(params, change);
   refit = true; // a new size may not fit the old view
   building = building.then(async () => {
