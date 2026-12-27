@@ -317,7 +317,11 @@ function checkKey() {
     } catch (e) {
       if (checked !== value) return;
       keyFailed = true;
-      if (!running) reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
+      if (running) return;
+      if (!m) reply.textContent = `Prompting did not load: ${e.message}`;
+      // A server that wants a key refuses an empty one the same way as a wrong one.
+      else if (e?.status === 401 && !secret) reply.textContent = "This server asks for an API key. Add yours above.";
+      else reply.textContent = m.explain(e);
     } finally {
       if (checked === value && !running) stop.disabled = true;
     }
