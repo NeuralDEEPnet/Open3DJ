@@ -68,6 +68,17 @@ test("a prompt builds the model's script and returns the report to the API", asy
   assert.equal(sent[0].headers["anthropic-dangerous-direct-browser-access"], "true");
   assert.match(sent[1].body.messages.at(-1).content[0].content, /"status":"ok"/);
   assert.equal(history.length, 4);
+  // Engine A's automatic breakpoint: the growing conversation is cached, not sent cold each round.
+  assert.deepEqual(sent[1].body.cache_control, { type: "ephemeral" });
+});
+
+test("the first model picked is a mid-priced one, and the page says what one click can cost", () => {
+  const list = [{ id: "claude-opus-x" }, { id: "claude-sonnet-x" }, { id: "claude-haiku-x" }];
+  assert.equal(llm.pickModel(list).id, "claude-sonnet-x");
+  assert.equal(llm.pickModel([{ id: "only-one" }]).id, "only-one");
+  assert.equal(llm.pickModel([]), undefined);
+  const page = readFileSync(join(ROOT, "scripts", "play", "playground.js"), "utf8");
+  assert.ok(page.includes(`up to ${llm.MAX_ROUNDS} requests`), "the notice names MAX_ROUNDS");
 });
 
 test("a failed request leaves the conversation as it was", async () => {

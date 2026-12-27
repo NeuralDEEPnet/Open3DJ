@@ -124,7 +124,8 @@ const prompting = el(
   el("div", { className: "row" }, send, stop, fresh, copy),
   el("label", {}, "Your Claude API key", key),
   models,
-  el("p", { className: "muted", textContent: "Your request and the script go from this tab to api.anthropic.com, billed to your key. The key is not saved and never reaches our servers." }),
+  // 6 is MAX_ROUNDS in llm.js (scripts/play.test.ts checks that they match).
+  el("p", { className: "muted", textContent: "Your request, the script and the conversation go from this tab to api.anthropic.com, billed to your key: one click can make up to 6 requests. The key is not saved and never reaches our servers." }),
   reply,
 );
 
@@ -145,6 +146,7 @@ function checkKey() {
       keys ??= m.keyField();
       if (!(await keys.check(value))) return;
       models.replaceChildren(...keys.list.map((x) => el("option", { value: x.id, textContent: x.display_name })));
+      models.value = m.pickModel(keys.list)?.id ?? "";
       models.disabled = false;
       reply.textContent = "Key accepted. Pick a model and describe your part.";
     } catch (e) {

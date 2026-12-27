@@ -63,6 +63,9 @@ export function keyField(open = connect) {
   return field;
 }
 
+/** The model picked first: a mid-priced Sonnet when the key lists one, else the newest listed. */
+export const pickModel = (list) => list.find((m) => /sonnet/i.test(m.id)) ?? list[0];
+
 /** What the visitor reads for an error: a refused key gets the playground's words, not the CLI's. */
 export function explain(error, client) {
   if (error?.status === 401) return "That key was refused (HTTP 401). Check that you pasted the whole key and that it is still active.";
@@ -88,7 +91,8 @@ export async function designTurn({ client, model, docs, history, request, script
   for (let round = 1; round <= MAX_ROUNDS; round++) {
     let final;
     try {
-      const body = JSON.stringify({ model: model.id, max_tokens: Math.min(model.max_tokens ?? MAX_TOKENS, MAX_TOKENS), system, tools: [TOOL], messages, stream: true });
+      // The top-level cache_control is Engine A's automatic breakpoint for the growing conversation.
+      const body = JSON.stringify({ model: model.id, max_tokens: Math.min(model.max_tokens ?? MAX_TOKENS, MAX_TOKENS), system, tools: [TOOL], messages, cache_control: { type: "ephemeral" }, stream: true });
       const reply = await client.stream("/v1/messages", body, { signal });
       const acc = new MessageAccumulator();
       for await (const event of readSse(reply.body)) {
