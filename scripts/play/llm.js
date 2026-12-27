@@ -1,7 +1,7 @@
 // Prompting in the browser playground: the visitor's own Claude API key, sent from their tab
 // straight to api.anthropic.com. The client, stream parser and model list are the ones in
 // packages/agent (RFC 0001). There is one tool: build the script and read the report.
-import { createApiClient } from "../../packages/agent/src/client.ts";
+import { KEY_PATTERN, createApiClient } from "../../packages/agent/src/client.ts";
 import { listModels } from "../../packages/agent/src/models.ts";
 import { readSse } from "../../packages/agent/src/sse.ts";
 import { MessageAccumulator } from "../../packages/agent/src/stream.ts";
@@ -34,6 +34,40 @@ export function connect(apiKey, fetchImpl = (...a) => fetch(...a)) {
     fetch: (url, init) => fetchImpl(url, { ...init, headers: { ...init.headers, "anthropic-dangerous-direct-browser-access": "true" } }),
   });
   return { client, models: () => listModels(client) };
+}
+
+/**
+ * The key field. check(value) lists the models of a key; an answer for a key the field has
+ * moved past is dropped (false), so only the key now in the field is ever used.
+ */
+export function keyField(open = connect) {
+  let latest = 0;
+  const field = { api: undefined, list: [] };
+  field.check = async (value) => {
+    const mine = ++latest;
+    field.api = undefined;
+    field.list = [];
+    if (!value) return false;
+    try {
+      if (/[\s\0]/.test(value) || value.length > 512) throw new Error("That does not look like a Claude API key. Paste the key alone, without spaces.");
+      const api = open(value);
+      const list = await api.models();
+      if (mine !== latest) return false;
+      Object.assign(field, { api, list });
+      return true;
+    } catch (e) {
+      if (mine !== latest) return false;
+      throw e;
+    }
+  };
+  return field;
+}
+
+/** What the visitor reads for an error: a refused key gets the playground's words, not the CLI's. */
+export function explain(error, client) {
+  if (error?.status === 401) return "That key was refused (HTTP 401). Check that you pasted the whole key and that it is still active.";
+  const text = String(error?.message ?? error);
+  return client ? client.redact(text) : text.replace(KEY_PATTERN, "[redacted key]");
 }
 
 /**

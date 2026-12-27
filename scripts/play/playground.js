@@ -128,39 +128,55 @@ const prompting = el(
   reply,
 );
 
-let api;
-let listed = [];
+let keys; // llm.js keyField: only the key now in the field is ever used
+let checked = ""; // the key the last check was for
+let checking = Promise.resolve(); // the last check; it never rejects
 let abort;
 const history_ = [];
 const docs = async () => (await realFetch("dsl.md")).text();
 
-key.addEventListener("change", async () => {
-  api = undefined;
+function checkKey() {
+  const value = (checked = key.value.trim());
   models.disabled = true;
-  if (!key.value.trim()) return;
-  try {
-    const next = (await loadLlm()).connect(key.value.trim());
-    listed = await next.models();
-    models.replaceChildren(...listed.map((m) => el("option", { value: m.id, textContent: m.display_name })));
-    models.disabled = false;
-    api = next;
-    reply.textContent = "Key accepted. Pick a model and describe your part.";
-  } catch (e) {
-    reply.textContent = e.message;
-  }
-});
+  checking = (async () => {
+    let m;
+    try {
+      m = await loadLlm();
+      keys ??= m.keyField();
+      if (!(await keys.check(value))) return;
+      models.replaceChildren(...keys.list.map((x) => el("option", { value: x.id, textContent: x.display_name })));
+      models.disabled = false;
+      reply.textContent = "Key accepted. Pick a model and describe your part.";
+    } catch (e) {
+      reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
+    }
+  })();
+}
+key.addEventListener("change", checkKey);
 
 send.addEventListener("click", async () => {
   if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
-  if (!api) return void (reply.textContent = "Add your Claude API key below, or use Copy for another AI.");
+  send.disabled = true;
+  // A key pasted just now may still be being checked: this click waits for it.
+  if (key.value.trim() !== checked) checkKey();
+  await checking;
+  const api = keys?.api;
+  const model = keys?.list.find((m) => m.id === models.value);
+  if (!api || !model) {
+    send.disabled = false;
+    if (!key.value.trim()) reply.textContent = "Add your Claude API key below, or use Copy for another AI.";
+    else if (api) reply.textContent = "Pick a model first.";
+    return;
+  }
+  const m = await loadLlm();
   abort = new AbortController();
-  send.disabled = fresh.disabled = true;
+  fresh.disabled = true;
   stop.disabled = false;
   reply.textContent = "";
   try {
-    const end = await (await loadLlm()).designTurn({
+    const end = await m.designTurn({
       client: api.client,
-      model: listed.find((m) => m.id === models.value),
+      model,
       docs: await docs(),
       history: history_,
       request: ask_.value.trim(),
@@ -176,7 +192,7 @@ send.addEventListener("click", async () => {
     if (end.reason === "refusal") reply.textContent = end.message;
     else if (end.message) reply.textContent += ` ${end.message}`;
   } catch (e) {
-    reply.textContent = abort.signal.aborted ? "Stopped." : api.client.redact(e.message);
+    reply.textContent = abort.signal.aborted ? "Stopped." : m.explain(e, api.client);
   } finally {
     send.disabled = fresh.disabled = false;
     stop.disabled = true;

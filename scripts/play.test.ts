@@ -102,6 +102,28 @@ test("a reply cut off inside a call is answered as not run, and a shorter call i
   assert.deepEqual(unanswered(history), [], "the next prompt would get HTTP 400");
 });
 
+test("a key check that the field has moved past is dropped", async () => {
+  const answer = new Map<string, (list: unknown[]) => void>();
+  const field = llm.keyField((value: string) => ({ client: value, models: () => new Promise((resolve) => answer.set(value, resolve)) }));
+  const first = field.check("key-one");
+  const second = field.check("key-two");
+  answer.get("key-two")!([{ id: "m2" }]);
+  answer.get("key-one")!([{ id: "m1" }]);
+  assert.deepEqual([await first, await second, field.api.client], [false, true, "key-two"]);
+  const late = field.check("key-three");
+  assert.equal(await field.check(""), false);
+  answer.get("key-three")!([{ id: "m3" }]);
+  assert.equal(await late, false);
+  assert.equal(field.api, undefined, "a cleared field leaves no key in use");
+});
+
+test("a refused key gets the playground's words, not the command line's", async () => {
+  const { models } = llm.connect("test-key-not-real", async () => new Response('{"error":{"type":"authentication_error","message":"invalid x-api-key"}}', { status: 401 }));
+  const refused = await models().catch((e: unknown) => e);
+  assert.match(llm.explain(refused), /^That key was refused/);
+  assert.doesNotMatch(llm.explain(refused), /ANTHROPIC_API_KEY|open3dj view/);
+});
+
 test("a refused prompt leaves the conversation as it was", async () => {
   const before = [{ role: "user", content: "a box" }, { role: "assistant", content: [{ type: "text", text: "Done." }] }];
   const history = structuredClone(before);
