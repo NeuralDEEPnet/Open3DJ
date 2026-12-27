@@ -25,7 +25,7 @@ test("the site build writes the page and a playground that loads only files it h
     const play = join(out, "play");
     for (const e of examples) assert.ok(existsSync(join(play, "examples", `${e.name}.o3j.js`)), `missing ${e.name}`);
     // m/scripts/play/llm.js is the path playground.js imports on first use.
-    for (const file of ["index.html", "playground.js", "play.css", "m/scripts/play/llm.js", "app/main.js", "vendor/three.module.js", "LICENSES.txt"]) assert.ok(existsSync(join(play, file)), file);
+    for (const file of ["index.html", "playground.js", "play.css", "cli.js", "m/scripts/play/llm.js", "app/main.js", "vendor/three.module.js", "LICENSES.txt"]) assert.ok(existsSync(join(play, file)), file);
     const modules = readdirSync(join(play, "m"), { recursive: true, encoding: "utf8" });
     assert.ok(modules.some((f) => f.endsWith("occt-wasm.wasm")) && modules.some((f) => f.endsWith("emscripten-module.wasm")));
     // Vendor code is skipped: minified files hold import-like text inside strings.
@@ -42,7 +42,7 @@ test("the site build writes the page and a playground that loads only files it h
     const policy = (/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(index)?.[1] ?? "").split("; ");
     const map = /<script type="importmap">([^<]*)<\/script>/.exec(index)?.[1] ?? "";
     const hash = createHash("sha256").update(map).digest("base64");
-    for (const d of ["default-src 'none'", `script-src 'self' 'sha256-${hash}'`, "worker-src 'self'", "connect-src 'self' blob: data: https://api.anthropic.com", "base-uri 'none'", "form-action 'none'", "object-src 'none'"]) {
+    for (const d of ["default-src 'none'", `script-src 'self' 'sha256-${hash}'`, "worker-src 'self'", "connect-src 'self' blob: data: https: http://localhost:* http://127.0.0.1:*", "base-uri 'none'", "form-action 'none'", "object-src 'none'"]) {
       assert.ok(policy.includes(d), `the playground's policy lacks ${d}`);
     }
     assert.ok(!policy.some((d) => d.startsWith("frame-ancestors")), "a meta tag cannot carry frame-ancestors");

@@ -13,7 +13,7 @@ test("the playground answers the viewer before it waits for anything", () => {
   const source = readFileSync(join(ROOT, "scripts", "play", "playground.js"), "utf8");
   const firstAwait = source.search(/\bawait\b/);
   for (const standIn of ["window.EventSource =", "window.fetch ="]) assert.ok(source.indexOf(standIn) >= 0 && source.indexOf(standIn) < firstAwait, `${standIn} comes after the first await`);
-  assert.doesNotMatch(source, /^import\b/m, "llm.js is loaded on first use, so a failure there cannot stop the viewer");
+  assert.doesNotMatch(source, /^import\b.*llm\.js/m, "llm.js is loaded on first use, so a failure there cannot stop the viewer");
 });
 
 const sse = (events: unknown[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -212,4 +212,86 @@ test("a refused prompt leaves the conversation as it was", async () => {
   const { end } = await turn([reply([text("I can't help with")], "refusal")], history);
   assert.equal(end.reason, "refusal");
   assert.deepEqual(history, before);
+});
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const oaTurn = (client: unknown, extra: object) => llm.openaiTurn({ client, model: "m", docs: "DOCS", history: [], request: "a cube", script: "", say: () => {}, ...extra });
+
+test("an OpenAI-compatible model builds through the tool, with the key sent only as a header", async () => {
+  const sent: any[] = [];
+  const answers = [
+    json({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "build", arguments: '{"script":"return box(1,1,1);"}' } }] } }] }),
+    json({ choices: [{ message: { role: "assistant", content: "Done." } }] }),
+  ];
+  const client = llm.connectOpenAI("https://example.test/v1/", "test-key-not-real", async (url: string, init: any) => (sent.push({ url, init }), answers.shift()!));
+  const built: string[] = [];
+  assert.equal((await oaTurn(client, { build: async (s: string) => (built.push(s), { ok: true, model: { report: {} } }) })).reason, "done");
+  assert.deepEqual(built, ["return box(1,1,1);"]);
+  assert.equal(sent[0].url, "https://example.test/v1/chat/completions");
+  assert.equal(sent[0].init.headers.authorization, "Bearer test-key-not-real");
+  assert.equal(sent[0].init.redirect, "error");
+  assert.doesNotMatch(sent[0].init.body, /test-key/);
+});
+
+test("a local model without tools needs no key and may answer with a code block", async () => {
+  const sent: any[] = [];
+  const answers = [json({ error: "model does not support tools" }, 400), json({ choices: [{ message: { role: "assistant", content: "```js\nreturn box(2,2,2);\n```" } }] })];
+  const client = llm.connectOpenAI("http://localhost:11434/v1", "", async (_: string, init: any) => (sent.push(init), answers.shift()!));
+  const built: string[] = [];
+  assert.equal((await oaTurn(client, { build: async (s: string) => (built.push(s), { ok: true, model: { report: {} } }) })).reason, "done");
+  assert.deepEqual(built, ["return box(2,2,2);\n"]);
+  assert.equal(sent[1].headers.authorization, undefined);
+  assert.ok(!("tools" in JSON.parse(sent[1].body)));
+});
+
+test("a key is never sent over plain http to another computer, or shown in an error", async () => {
+  assert.throws(() => llm.connectOpenAI("http://192.168.1.5:11434/v1", "k"), /https/);
+  const client = llm.connectOpenAI("https://example.test/v1", "test-key-not-real", async () => new Response("bad key test-key-not-real", { status: 401 }));
+  await assert.rejects(client.models(), (e: Error) => !e.message.includes("test-key-not-real") && /401/.test(e.message));
+});
+
+test("a key names its provider only when the prefix is unmistakable, and a local server is found", async () => {
+  assert.equal(llm.providerFor("sk-ant-x"), "Claude");
+  assert.equal(llm.providerFor("sk-or-x"), "OpenRouter");
+  assert.equal(llm.providerFor("AIzax"), "Google Gemini");
+  assert.equal(llm.providerFor("sk-x"), "");
+  assert.deepEqual(llm.chatModels(["llama3", "nomic-embed-text", "whisper-1"]), ["llama3"]);
+  const only1234 = async (url: string) => {
+    if (!url.startsWith("http://localhost:1234/")) throw new TypeError("refused");
+    return json({ data: [{ id: "qwen" }] });
+  };
+  assert.equal(await llm.findLocal(["http://localhost:11434/v1", "http://localhost:1234/v1"], only1234), "http://localhost:1234/v1");
+});
+
+test("a newer model choice wins over a slower earlier one, whichever provider each names", async () => {
+  const answer = new Map<string, (list: unknown[]) => void>();
+  // The page's choice: [provider, address, key]. Claude is listed first, OpenRouter third.
+  const claude = JSON.stringify(["0", "", "sk-ant-test-not-real"]);
+  const router = JSON.stringify(["2", "https://openrouter.ai/api/v1", "sk-or-test-not-real"]);
+  const field = llm.keyField((value: string) => ({ at: JSON.parse(value)[0], models: () => new Promise((resolve) => answer.set(value, resolve)) }));
+  const first = field.check(claude);
+  const firstSignal = field.signal;
+  const second = field.check(router);
+  assert.ok(firstSignal.aborted, "a prompt on the earlier choice stops at once");
+  answer.get(router)!([{ id: "m2" }]);
+  answer.get(claude)!([{ id: "m1" }]);
+  assert.deepEqual([await first, await second, field.api.at, field.list], [false, true, "2", [{ id: "m2" }]]);
+});
+
+test("an OpenAI-compatible model list can be cancelled, and its turn ends the way Claude's does", { timeout: 2000 }, async () => {
+  let seen: AbortSignal | undefined;
+  const client = llm.connectOpenAI("https://example.test/v1", "test-key-not-real", async (_: string, init: any) => {
+    seen = init.signal;
+    return new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason)));
+  });
+  const stopping = new AbortController();
+  const listing = client.models({ signal: stopping.signal });
+  stopping.abort(new Error("the model choice changed"));
+  await assert.rejects(listing, /the model choice changed/);
+  assert.ok(seen?.aborted);
+  const rounds = Array.from({ length: llm.MAX_ROUNDS }, (_, i) => json({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: `c${i}`, type: "function", function: { name: "build", arguments: '{"script":"return box(1,1,1);"}' } }] } }] }));
+  const busy = llm.connectOpenAI("https://example.test/v1", "", async () => rounds.shift()!);
+  const end = await oaTurn(busy, { build: async () => ({ ok: true, model: { report: {} } }) });
+  assert.equal(end.reason, "max_rounds");
+  assert.match(end.message, new RegExp(`${llm.MAX_ROUNDS} rounds`));
 });

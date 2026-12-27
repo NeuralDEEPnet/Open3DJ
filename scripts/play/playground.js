@@ -1,9 +1,10 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
-// viewer runs unchanged. Nothing leaves this computer until the visitor prompts Claude with
-// their own key; then the request, the script and the conversation go to api.anthropic.com.
+// viewer runs unchanged. Nothing leaves this computer until the visitor prompts a model they
+// connect; then the request, the script and the conversation go to that model's address.
 // The viewer's module starts as soon as this one first waits, so the stand-ins for its server
 // go in before that, and they hold api/ requests until the examples list is here.
+import { command, linked } from "./cli.js";
 
 const realFetch = window.fetch.bind(window);
 let name = "enclosure";
@@ -108,11 +109,66 @@ const code = el("textarea", { id: "play-code", spellcheck: false, ariaLabel: "Op
 const runButton = el("button", { type: "button", id: "play-run", textContent: "Run script (Ctrl+Enter)" });
 const status = el("p", { id: "play-status", role: "status" });
 const downloads = el("div", { className: "row" });
-// ---- prompting with the visitor's own key -----------------------------------------------
+// ---- the command line: new shapes without an AI -----------------------------------------
+
+const cli = el("input", { type: "text", id: "play-cli", spellcheck: false, autocomplete: "off", placeholder: "box 40 20 5", ariaLabel: "Command line" });
+const answer = el("pre", { id: "play-cli-out", role: "status" });
+const typed = [];
+let at = 0;
+
+async function enter() {
+  const line = cli.value.trim();
+  if (!line) return;
+  typed.push(line);
+  at = typed.length;
+  const before = code.value;
+  const next = command(line, before);
+  if (!next.script) return void (answer.textContent = next.message);
+  cli.value = "";
+  answer.textContent = `> ${line}`;
+  code.value = next.script;
+  name = "shape"; // downloads are not named after the example that was open
+  const result = await runEdited();
+  // A change the kernel refuses (a fillet too big, say) is taken back, so the next one works.
+  if (!result.ok && code.value === next.script) {
+    answer.textContent = `> ${line}\n${result.error.message}`;
+    cli.value = line;
+    code.value = before;
+    await runEdited();
+  }
+}
+
+cli.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") return void enter();
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  e.preventDefault();
+  at = Math.max(0, Math.min(typed.length, at + (e.key === "ArrowUp" ? -1 : 1)));
+  cli.value = typed[at] ?? "";
+});
+
+// ---- prompting with the visitor's own model ----------------------------------------------
 
 const ask_ = el("textarea", { id: "play-ask", ariaLabel: "Describe what to build", placeholder: "A wall hook for a 30 mm rail, two M4 screw holes..." });
-const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: "sk-ant-..." });
-const models = el("select", { id: "play-model", disabled: true });
+// [name, address, key placeholder]. Claude has its own API; the others speak OpenAI's.
+const PROVIDERS = [
+  ["Claude", "", "sk-ant-..."],
+  ["OpenAI", "https://api.openai.com/v1", "sk-..."],
+  ["OpenRouter", "https://openrouter.ai/api/v1", "sk-or-..."],
+  ["Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "API key"],
+  ["Ollama on this computer", "http://localhost:11434/v1", "not needed"],
+  ["LM Studio on this computer", "http://localhost:1234/v1", "not needed"],
+  ["Other OpenAI-compatible", "https://", "API key, if it needs one"],
+];
+const provider = el("select", { id: "play-provider" }, ...PROVIDERS.map(([label], i) => el("option", { value: i, textContent: label })));
+const address = el("input", { type: "text", id: "play-url", spellcheck: false, autocomplete: "off" });
+const addressRow = el("label", { hidden: true }, "Server address", address);
+const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: PROVIDERS[0][2] });
+const connectButton = el("button", { type: "button", id: "play-connect", textContent: "Connect" });
+const localButton = el("button", { type: "button", id: "play-local", textContent: "Find a local model" });
+const models = el("input", { type: "text", id: "play-model", placeholder: "Model (connect first)", spellcheck: false, autocomplete: "off" });
+models.setAttribute("list", "play-models");
+const modelList = el("datalist", { id: "play-models" });
+const note = el("p", { className: "muted" });
 const send = el("button", { type: "button", textContent: "Build it" });
 const stop = el("button", { type: "button", textContent: "Stop", disabled: true });
 const fresh = el("button", { type: "button", textContent: "New conversation" });
@@ -122,22 +178,26 @@ const prompting = el(
   "div",
   { id: "play-prompt" },
   el("label", {}, "Describe what to build", ask_),
-  // The key and the model come before Build it, in the order a visitor fills them in.
-  el("label", {}, "Your Claude API key", key),
+  // The model choice comes before Build it, in the order a visitor fills it in.
+  el("label", {}, "AI model", provider),
+  addressRow,
+  el("label", {}, "API key", key),
+  el("div", { className: "row" }, connectButton, localButton),
   el("label", {}, "Model", models),
+  modelList,
   el("div", { className: "row" }, send, stop, fresh, copy),
-  // 6 is MAX_ROUNDS in llm.js (scripts/play.test.ts checks that they match).
-  el("p", { className: "muted", textContent: "Your request, the script and the conversation go from this tab to api.anthropic.com, billed to your key: one click can make up to 6 requests. The key is not saved and never reaches our servers." }),
+  note,
   reply,
 );
 
-let keys; // llm.js keyField: only the key now in the field is ever used
-let checked = ""; // the key the last check was for, or null once it was dropped
+let keys; // llm.js keyField: only the model choice now in the form is ever used
+let checked = ""; // the choice the last check was for, or null once it was dropped
 let checking = Promise.resolve(); // the last check; it never rejects
 let keyFailed = false; // the last check ended with an error, so Build it checks again
 let abort;
 let running = false; // a prompt is running
-const history_ = [];
+// Replaced, never emptied in place: a prompt stopped by a new choice keeps writing to its own copy.
+let history_ = [];
 // The DSL reference, loaded ahead: Copy for another AI can then write the clipboard within
 // the click itself, as some browsers require, and every prompt reuses it.
 let dslText;
@@ -152,40 +212,108 @@ const moveFocus = (from, to) => {
   if (document.activeElement === from || document.activeElement === document.body) to.focus();
 };
 
-/** The field no longer holds the checked key: stop a prompt that runs on it, forget its models. */
+/** The model choice in the form, as one value: a check is for exactly this. */
+const choiceNow = () => JSON.stringify([provider.value, address.value.trim(), key.value.trim()]);
+const isClaude = () => provider.value === "0";
+
+/** What keyField opens for a choice: a client and its model list, one shape for both kinds. */
+const opener = (m) => (value) => {
+  const [index, url, secret] = JSON.parse(value);
+  if (secret) m.checkKey(secret);
+  if (index === "0") {
+    const { client, models: list } = m.connect(secret);
+    return { claude: true, client, redact: (text) => client.redact(text), models: list };
+  }
+  const api = m.connectOpenAI(url, secret);
+  // Some servers have no model list: the name can still be typed.
+  const list = (o) => api.models(o).then((ids) => m.chatModels(ids).map((id) => ({ id })), (e) => (e.status === 404 ? [] : Promise.reject(e)));
+  return { ...api, claude: false, models: list };
+};
+
+function explain() {
+  const local = address.value.startsWith("http://");
+  const where = isClaude() ? "api.anthropic.com" : address.value;
+  // 6 is MAX_ROUNDS in llm.js (scripts/play.test.ts checks that they match).
+  note.textContent = `Your request, the script and the conversation go from this tab to ${where}${local ? "" : ", billed to your key"}: one click can make up to 6 requests. A key is not saved and never reaches our servers.`;
+  if (local) note.textContent += ` Allow this page on the model server (Ollama: set OLLAMA_ORIGINS=${location.origin}. LM Studio: turn on CORS), allow the browser's local network prompt, and give the model a context of at least 32k.`;
+}
+
+/** The form no longer holds the checked choice: stop a prompt that runs on it, forget its models. */
 function forgetKey() {
   checked = null;
   keyFailed = false;
   keys?.cancel();
-  models.replaceChildren();
-  models.disabled = true;
+  modelList.replaceChildren();
   if (!running) {
     reply.textContent = "";
     stop.disabled = true;
   }
 }
 
+// A key belongs to one address: changing either forgets the key, the models and the chat.
+function reset() {
+  key.value = "";
+  models.value = "";
+  history_ = [];
+  forgetKey();
+  explain();
+}
+function choose(index, url = PROVIDERS[index][1]) {
+  provider.value = index;
+  address.value = url;
+  addressRow.hidden = !url;
+  key.placeholder = PROVIDERS[index][2];
+}
+provider.addEventListener("change", () => {
+  choose(provider.value);
+  reset();
+});
+address.addEventListener("change", reset);
+
+// The provider and address are remembered in this browser; a key never is.
+try {
+  const [index, url] = JSON.parse(localStorage.getItem("open3dj-model")) ?? [];
+  if (PROVIDERS[index]) choose(index, url);
+} catch {}
+explain();
+
 function checkKey() {
   forgetKey();
-  const value = key.value.trim();
-  if (!value) return void (checking = Promise.resolve());
+  const secret = key.value.trim();
+  // Claude needs a key; a model on this computer, or some other servers, need none.
+  if (isClaude() && !secret) return void (checking = Promise.resolve());
+  let value = choiceNow();
   checked = value;
   // Stop cancels a check that hangs.
   if (!running) {
-    reply.textContent = "Checking the key...";
+    reply.textContent = "Connecting...";
     stop.disabled = false;
   }
   checking = (async () => {
     let m;
     try {
       m = await loadLlm();
-      if (checked !== value) return; // the field moved on while prompting loaded
-      keys ??= m.keyField();
+      if (checked !== value) return; // the form moved on while prompting loaded
+      // A key that names its provider goes only there, whatever the list shows: the old
+      // address's models and chat go, as when the visitor picks it.
+      const named = PROVIDERS.findIndex(([label]) => label === m.providerFor(secret));
+      if (named >= 0 && named !== Number(provider.value)) {
+        choose(named);
+        models.value = "";
+        history_ = [];
+        explain();
+        value = checked = choiceNow();
+      }
+      keys ??= m.keyField(opener(m));
       if (!(await keys.check(value))) return;
-      models.replaceChildren(...keys.list.map((x) => el("option", { value: x.id, textContent: x.display_name })));
-      models.value = m.pickModel(keys.list)?.id ?? "";
-      models.disabled = false;
-      if (!running) reply.textContent = "Key accepted. Pick a model and describe your part.";
+      modelList.replaceChildren(...keys.list.map((x) => el("option", { value: x.id, label: x.display_name ?? x.id })));
+      // A mid-priced Claude model first, else the first listed; a listed name already there stays.
+      const first = keys.api.claude ? m.pickModel(keys.list) : keys.list[0];
+      if (first && !keys.list.some((x) => x.id === models.value.trim())) models.value = first.id;
+      try {
+        localStorage.setItem("open3dj-model", JSON.stringify([Number(provider.value), address.value]));
+      } catch {}
+      if (!running) reply.textContent = keys.list.length ? "Connected. Pick a model and describe your part." : "Connected. Type the model name.";
     } catch (e) {
       if (checked !== value) return;
       keyFailed = true;
@@ -195,28 +323,51 @@ function checkKey() {
     }
   })();
 }
-// Editing the key stops a prompt on the old one at once, before the field loses focus.
-key.addEventListener("input", () => {
-  if (key.value.trim() !== checked) forgetKey();
-});
+// Editing the key or the address stops a prompt on the old choice at once, before the field
+// loses focus.
+for (const field of [key, address]) {
+  field.addEventListener("input", () => {
+    if (choiceNow() !== checked) forgetKey();
+  });
+}
 key.addEventListener("change", checkKey);
+connectButton.addEventListener("click", checkKey);
+
+localButton.addEventListener("click", async () => {
+  const before = choiceNow();
+  reply.textContent = "Looking for Ollama and LM Studio on this computer...";
+  const local = PROVIDERS.map((p, i) => [i, p[1]]).filter(([, url]) => url.startsWith("http://"));
+  let found;
+  try {
+    found = await (await loadLlm()).findLocal(local.map(([, url]) => url));
+  } catch (e) {
+    return void (reply.textContent = `Prompting did not load: ${e.message}`);
+  }
+  if (choiceNow() !== before) return; // the visitor chose something else meanwhile
+  const hit = local.find(([, url]) => url === found);
+  if (!hit) return void (reply.textContent = `None answered. Start one, and allow this page: set OLLAMA_ORIGINS=${location.origin} for Ollama, or turn on CORS in LM Studio.`);
+  choose(hit[0]);
+  reset();
+  checkKey();
+});
 
 send.addEventListener("click", async () => {
   if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
   send.disabled = true;
-  // A key pasted just now may still be being checked: this click waits for it. A key whose
+  // A choice made just now may still be being checked: this click waits for it. A choice whose
   // check failed is checked again, and the check says why when it fails once more.
-  if (key.value.trim() !== checked || keyFailed) checkKey();
+  if (choiceNow() !== checked || keyFailed) checkKey();
   await checking;
   const api = keys?.api;
-  const keySignal = keys?.signal; // aborts when the field stops holding this key
-  const model = keys?.list.find((m) => m.id === models.value);
-  if (!api || !model) {
+  const list = keys?.list ?? [];
+  const keySignal = keys?.signal; // aborts when the form stops holding this choice
+  const modelName = models.value.trim();
+  if (!api || !modelName) {
     send.disabled = false;
     moveFocus(send, send);
-    if (!key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
-    else if (api) reply.textContent = "Pick a model first.";
-    else if (!reply.textContent) reply.textContent = "The key changed while it was checked. Press Build it again.";
+    if (isClaude() && !key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
+    else if (api) reply.textContent = "Type or pick a model name.";
+    else if (!reply.textContent) reply.textContent = "The model choice changed while it was checked. Press Build it again.";
     return;
   }
   const m = await loadLlm();
@@ -228,9 +379,9 @@ send.addEventListener("click", async () => {
   moveFocus(send, stop);
   reply.textContent = "";
   try {
-    const end = await m.designTurn({
-      client: api.client,
-      model,
+    const end = await (api.claude ? m.designTurn : m.openaiTurn)({
+      client: api.claude ? api.client : api,
+      model: api.claude ? (list.find((x) => x.id === modelName) ?? { id: modelName }) : modelName,
       docs: await dsl,
       history: history_,
       request: ask_.value.trim(),
@@ -247,7 +398,7 @@ send.addEventListener("click", async () => {
     if (end.reason === "refusal") reply.textContent = end.message;
     else if (end.message) reply.append(reply.textContent ? ` ${end.message}` : end.message);
   } catch (e) {
-    reply.textContent = !signal.aborted ? m.explain(e, api.client) : keySignal.aborted ? "Stopped: the key in the field changed." : "Stopped.";
+    reply.textContent = !signal.aborted ? m.explain(e, api) : keySignal.aborted ? "Stopped: the model choice changed." : "Stopped.";
   } finally {
     running = false;
     send.disabled = fresh.disabled = false;
@@ -257,13 +408,13 @@ send.addEventListener("click", async () => {
 });
 stop.addEventListener("click", () => {
   if (running) return void abort.abort();
-  // No prompt runs, so Stop cancels the key check that is still waiting for the model list.
+  // No prompt runs, so Stop cancels the check that is still waiting for the model list.
   forgetKey();
-  reply.textContent = "Key check stopped. Press Build it to check the key again.";
+  reply.textContent = "Connecting stopped. Press Connect or Build it to try again.";
 });
 fresh.addEventListener("click", () => {
-  history_.length = 0;
-  reply.textContent = "New conversation: Claude no longer sees the earlier prompts. The script in the editor stays.";
+  history_ = [];
+  reply.textContent = "New conversation: the model no longer sees the earlier prompts. The script in the editor stays.";
 });
 copy.addEventListener("click", () => {
   if (dslError) return void (reply.textContent = `The DSL reference did not load (${dslError.message}). Reload the page to try again.`);
@@ -281,6 +432,8 @@ const panel = el(
   "details",
   { id: "play", open: true },
   el("summary", { textContent: "Playground" }),
+  el("label", {}, "Command line (type help, then Enter)", cli),
+  answer,
   prompting,
   el("label", {}, "Example", picker),
   sliders,
@@ -404,6 +557,14 @@ code.addEventListener("keydown", (e) => {
 panel.addEventListener("keydown", (e) => e.stopPropagation());
 
 document.getElementById("tree-panel").prepend(panel);
-document.getElementById("status-link").title = "The CAD engine runs in this tab. Prompts you send with your key go to api.anthropic.com.";
+document.getElementById("status-link").title = "The CAD engine runs in this tab. Prompts go only to the model you connect.";
 document.getElementById("project-name").textContent = "playground";
-open(name);
+// The front page's command box opens the playground with ?cmd=.
+const asked = new URLSearchParams(location.search).get("cmd");
+const first = linked(asked);
+if (asked && !first) answer.textContent = `"${asked.slice(0, 80)}" is not a shape command. Type help, then Enter.`;
+if (first) {
+  cli.value = first;
+  enter();
+} else open(name);
+

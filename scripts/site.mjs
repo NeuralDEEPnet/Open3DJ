@@ -43,6 +43,7 @@ const put = (from, to) => {
 for (const [to, { file }] of viewerAssets()) put(file, to);
 put(join(root, "scripts", "play", "playground.js"), "playground.js");
 put(join(root, "scripts", "play", "play.css"), "play.css");
+put(join(root, "scripts", "play", "cli.js"), "cli.js");
 put(join(root, "docs", "DSL.md"), "dsl.md");
 for (const { name } of examples) put(join(root, "examples", name, `${name}.o3j.js`), `examples/${name}.o3j.js`);
 writeFileSync(join(play, "examples.json"), JSON.stringify(examples.map((e) => e.name)));
@@ -66,13 +67,14 @@ writeFileSync(join(play, "LICENSES.txt"), licences.join(`\n\n${"-".repeat(72)}\n
 const mainTag = '<script type="module" src="app/main.js"></script>';
 const page = viewerPage("playground");
 if (!page.html.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
-// The policy open3dj view sends, for a meta tag: plus the engine's worker and the Claude API.
-// The page compiles no WebAssembly; the engine does, in its worker, which this policy does not
-// govern. frame-ancestors only works as a response header, so the host must send it.
+// The policy open3dj view sends, for a meta tag: plus the engine's worker and the model servers a
+// visitor can pick (any https address, or a model server on their own computer). The page
+// compiles no WebAssembly; the engine does, in its worker, which this policy does not govern.
+// frame-ancestors only works as a response header, so the host must send it.
 const policy = page.csp
   .split("; ")
   .filter((d) => !d.startsWith("frame-ancestors"))
-  .map((d) => (d.startsWith("connect-src") ? `${d} blob: data: https://api.anthropic.com` : d))
+  .map((d) => (d.startsWith("connect-src") ? `${d} blob: data: https: http://localhost:* http://127.0.0.1:*` : d))
   .concat("worker-src 'self'", "object-src 'none'")
   .join("; ");
 const head = `<head>\n<meta http-equiv="Content-Security-Policy" content="${policy}">`;
@@ -107,6 +109,7 @@ h2{margin:56px 0 16px;border-top:1px solid var(--line);padding-top:24px}
 .lead{font-size:1.3rem;max-width:36ch;color:var(--dim)}
 .button{display:inline-block;margin:24px 0 32px;padding:12px 22px;background:var(--accent);color:#04121a;border-radius:6px;font-weight:600;text-decoration:none}
 .button.second{margin-left:8px;background:none;color:var(--accent);border:1px solid var(--line)}
+.cmd{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 20px}.cmd label{flex:1 0 100%}.cmd input{flex:1;max-width:28rem;padding:12px;font:1rem ui-monospace,Consolas,monospace;color:var(--text);background:var(--panel);border:1px solid var(--accent);border-radius:6px}.cmd .button{margin:0;border:0;font:600 1rem system-ui,sans-serif;cursor:pointer}
 .hint{color:var(--dim);font-size:.95rem;max-width:62ch;margin:-12px 0 28px}
 img{display:block;width:100%;height:auto}
 .shot{border:1px solid var(--line);border-radius:10px}
@@ -123,9 +126,15 @@ footer{color:var(--dim);border-top:1px solid var(--line);margin-top:56px}
 <header>
 <h1>Open3DJ</h1>
 <p class="lead">Open-source CAD that AI agents and people use to design precise, checked parts and assemblies, on your own computer.</p>
+<form class="cmd" action="play/" method="get">
+<label for="cmd">Make a shape: type a command and press Enter</label>
+<input id="cmd" name="cmd" placeholder="box 40 20 5" autocomplete="off" spellcheck="false" required>
+<button class="button" type="submit">Build</button>
+</form>
+<p class="hint">Also: cylinder 20 30, cone 20 10 15, sphere 12, torus 40 6, tube 20 14 30. Sizes are in mm.</p>
 <a class="button" href="play/">Try it in your browser</a>
 <a class="button second" href="${repo}">Get it on GitHub</a>
-<p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer, and your scripts stay there unless you ask Claude to design with your own API key. The first visit loads about 22 MB.</p>
+<p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer, and your scripts stay there unless you send a prompt to an online model with your own key. The first visit loads about 22 MB.</p>
 <a href="play/"><img class="shot" src="img/viewer.png" alt="The Open3DJ viewer showing the enclosure example. Open the playground."></a>
 </header>
 <main>

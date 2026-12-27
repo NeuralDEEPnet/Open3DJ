@@ -1,6 +1,7 @@
-// Prompting in the browser playground: the visitor's own Claude API key, sent from their tab
-// straight to api.anthropic.com. The client, stream parser and model list are the ones in
-// packages/agent (RFC 0001). There is one tool: build the script and read the report.
+// Prompting in the browser playground, with the visitor's own model: a Claude API key, a key
+// for any OpenAI-compatible service, or a model on their own computer. Requests go from their
+// tab straight to that address. For Claude, the client, stream parser and model list are the
+// ones in packages/agent (RFC 0001). There is one tool: build the script and read the report.
 import { KEY_PATTERN, createApiClient } from "../../packages/agent/src/client.ts";
 import { listModels } from "../../packages/agent/src/models.ts";
 import { readSse } from "../../packages/agent/src/sse.ts";
@@ -37,17 +38,18 @@ export function connect(apiKey, fetchImpl = (...a) => fetch(...a)) {
 }
 
 /**
- * The key field. check(value) lists the models of a key and cancel() drops the key. An answer
- * for a key the field has moved past is dropped (false), and signal aborts as soon as the key
- * it belongs to is replaced, cleared or cancelled, so a prompt that runs on that key stops:
- * only the key now in the field is ever used.
+ * The model choice: a provider, its address and a key. check(value) opens a client for the
+ * choice and lists its models; cancel() drops the choice. An answer for a choice the form has
+ * moved past is dropped (false), and signal aborts as soon as the choice it belongs to is
+ * replaced, cleared or cancelled, so a prompt that runs on it stops: only the choice now in
+ * the form is ever used. open(value) returns {models({signal})}, the list as [{id}].
  */
 export function keyField(open = connect) {
   let latest = 0;
   let current = new AbortController();
   const field = { api: undefined, list: [], signal: current.signal };
   const drop = () => {
-    current.abort(new Error("the key in the field changed"));
+    current.abort(new Error("the model choice changed"));
     current = new AbortController();
     Object.assign(field, { api: undefined, list: [], signal: current.signal });
     return ++latest;
@@ -57,7 +59,6 @@ export function keyField(open = connect) {
     const mine = drop();
     if (!value) return false;
     try {
-      if (/[\s\0]/.test(value) || value.length > 512) throw new Error("That does not look like a Claude API key. Paste the key alone, without spaces.");
       const api = open(value);
       // cancel() or the next check aborts this request too.
       const list = await api.models({ signal: field.signal });
@@ -72,6 +73,12 @@ export function keyField(open = connect) {
   return field;
 }
 
+/** A key pasted with spaces or another line in it would be refused anyway: say why first. */
+export function checkKey(key) {
+  if (/[\s\0]/.test(key) || key.length > 512) throw new Error("That does not look like an API key. Paste the key alone, without spaces.");
+  return key;
+}
+
 /** The model picked first: a mid-priced Sonnet when the key lists one, else the newest listed. */
 export const pickModel = (list) => list.find((m) => /sonnet/i.test(m.id)) ?? list[0];
 
@@ -79,7 +86,9 @@ export const pickModel = (list) => list.find((m) => /sonnet/i.test(m.id)) ?? lis
 export function explain(error, client) {
   if (error?.status === 401) return "That key was refused (HTTP 401). Check that you pasted the whole key and that it is still active.";
   const text = String(error?.message ?? error);
-  return client ? client.redact(text) : text.replace(KEY_PATTERN, "[redacted key]");
+  const shown = client ? client.redact(text) : text.replace(KEY_PATTERN, "[redacted key]");
+  // fetch fails this way when nothing answers or the server does not allow this page.
+  return error instanceof TypeError ? `${shown} The browser could not reach it. Check the address, and that the server allows this page.` : shown;
 }
 
 /**
@@ -162,4 +171,95 @@ async function runBuilds(uses, inputs, build, signal) {
     results.push({ type: "tool_result", tool_use_id: use.id, content, is_error: !ok });
   }
   return results;
+}
+
+// ---- any OpenAI-compatible server: hosted services, Ollama, LM Studio --------------------
+
+export function connectOpenAI(baseUrl, apiKey = "", fetchImpl = (...a) => fetch(...a)) {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  const { protocol, hostname } = new URL(base);
+  // A key never travels unencrypted, except to the visitor's own computer.
+  if (protocol !== "https:" && !(protocol === "http:" && ["localhost", "127.0.0.1"].includes(hostname))) {
+    throw new Error("The address must start with https://, or be http://localhost on your own computer.");
+  }
+  const redact = (text) => (apiKey ? String(text).replaceAll(apiKey, "[key]") : String(text));
+  const call = async (path, body, signal) => {
+    const headers = { "content-type": "application/json", ...(apiKey && { authorization: `Bearer ${apiKey}` }) };
+    const res = await fetchImpl(base + path, { method: body ? "POST" : "GET", headers, body, signal, redirect: "error" });
+    if (!res.ok) throw Object.assign(new Error(redact(`${res.status}: ${(await res.text()).slice(0, 300)}`)), { status: res.status });
+    return res.json();
+  };
+  return {
+    redact,
+    models: async (options) => ((await call("/models", undefined, options?.signal)).data ?? []).map((m) => m.id),
+    chat: (body, signal) => call("/chat/completions", JSON.stringify(body), signal),
+  };
+}
+
+/**
+ * Like designTurn, in the OpenAI message format, and it ends the same way: {reason, message?}.
+ * A model without tools may answer with a code block.
+ */
+export async function openaiTurn({ client, model, docs, history, request, script, build, say, signal }) {
+  const messages = [...history, { role: "user", content: `${request}\n\nThe script in the editor now:\n${script}` }];
+  const system = { role: "system", content: `${PREAMBLE} Without a build tool, reply with the script in one js code block.\n\n${docs}` };
+  let tools = [{ type: "function", function: { name: TOOL.name, description: TOOL.description, parameters: TOOL.input_schema } }];
+  const keep = (end) => (history.splice(0, history.length, ...messages), end);
+  const tell = (r) => JSON.stringify(r.ok ? r.model.report : r.error).slice(0, MAX_REPORT_CHARS);
+  for (let round = 1; round <= MAX_ROUNDS; round++) {
+    let res;
+    try {
+      res = await client.chat({ model, messages: [system, ...messages], ...(tools && { tools }), stream: false }, signal);
+    } catch (e) {
+      if (!tools || e.status !== 400 || !/tool/i.test(e.message)) throw e;
+      tools = undefined;
+      continue;
+    }
+    const choice = res.choices?.[0];
+    if (!choice?.message) throw new Error("The server sent no reply. Check the address and the model name.");
+    messages.push(choice.message);
+    if (choice.message.content) say(choice.message.content);
+    const calls = choice.message.tool_calls ?? [];
+    for (const c of calls) {
+      let source;
+      try {
+        source = JSON.parse(c.function.arguments).script;
+      } catch {}
+      let result = { ok: false, error: { code: "BAD_INPUT", message: "build needs a complete script" } };
+      if (typeof source === "string" && !signal?.aborted) result = await build(source);
+      messages.push({ role: "tool", tool_call_id: c.id, content: tell(result) });
+    }
+    if (calls.length) continue;
+    const block = /```(?:js|javascript)?\s*\n([\s\S]*?\breturn\b[\s\S]*?)```/.exec(choice.message.content ?? "")?.[1];
+    if (!block || signal?.aborted) return keep(choice.finish_reason === "length" ? { reason: "max_tokens", message: "The reply reached its output token limit." } : { reason: "done" });
+    const result = await build(block);
+    if (result.ok) return keep({ reason: "done" });
+    messages.push({ role: "user", content: `The build failed. Send a corrected script. ${tell(result)}` });
+  }
+  return keep({ reason: "max_rounds", message: `This prompt used its ${MAX_ROUNDS} rounds. Send another prompt to go on.` });
+}
+
+// ---- connecting without reading a manual -------------------------------------------------
+
+/** The provider a key's prefix names, or "" when it could belong to several. */
+export function providerFor(key) {
+  if (key.startsWith("sk-ant-")) return "Claude";
+  if (key.startsWith("sk-or-")) return "OpenRouter";
+  if (key.startsWith("AIza")) return "Google Gemini";
+  return "";
+}
+
+/** Drop the models in a server's list that cannot write a script. */
+export const chatModels = (ids) => ids.filter((id) => !/embed|whisper|tts|transcri|dall-e|moderation|image|audio|realtime/i.test(id));
+
+/** The first address that lists a chat model. */
+export async function findLocal(addresses, fetchImpl) {
+  for (const address of addresses) {
+    try {
+      if (chatModels(await connectOpenAI(address, "", fetchImpl).models()).length) return address;
+    } catch {
+      // nothing is listening there, or it does not allow this page
+    }
+  }
+  return "";
 }
