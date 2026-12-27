@@ -216,6 +216,8 @@ const moveFocus = (from, to) => {
 /** The model choice in the form, as one value: a check is for exactly this. */
 const choiceNow = () => JSON.stringify([provider.value, address.value.trim(), key.value.trim()]);
 const isClaude = () => provider.value === "0";
+/** A check of the choice now in the form is still waiting for its model list. */
+const checkPending = () => checked === choiceNow() && !keyFailed && !keys?.api;
 
 /** What keyField opens for a choice: a client and its model list, one shape for both kinds. */
 const opener = (m) => (value) => {
@@ -368,11 +370,12 @@ send.addEventListener("click", async () => {
   // A choice made just now may still be being checked: this click waits for it. A choice whose
   // check failed is checked again, and the check says why when it fails once more.
   if (choiceNow() !== checked || keyFailed) checkKey();
-  // A check that began while the last prompt ran may still be waiting: say so, as a new one does.
-  else if (!keys?.api) reply.textContent = "Connecting...";
+  // A check that began while the last prompt ran may still be waiting: say so, as a new one does
+  // (once: the reply is a log region, so the same words again may be read out again).
+  else if (checkPending() && reply.textContent !== "Connecting...") reply.textContent = "Connecting...";
   // While this click waits for a check, Stop cancels it. A check that began during a prompt
   // leaves Stop off once that prompt ends, so without this a hung model list locked both buttons.
-  const waits = checked === choiceNow() && !keys?.api;
+  const waits = checkPending();
   if (waits) {
     stop.disabled = false;
     moveFocus(send, stop);
@@ -384,8 +387,11 @@ send.addEventListener("click", async () => {
   const modelName = models.value.trim();
   if (!api || !modelName) {
     send.disabled = false;
-    stop.disabled = true;
-    moveFocus(waits ? stop : send, send);
+    // A newer check, started while this click waited, keeps Stop for itself.
+    if (!checkPending()) {
+      stop.disabled = true;
+      moveFocus(waits ? stop : send, send);
+    }
     if (isClaude() && !key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
     else if (api) reply.textContent = "Type or pick a model name.";
     else if (!reply.textContent) reply.textContent = "The model choice changed while it was checked. Press Build it again.";

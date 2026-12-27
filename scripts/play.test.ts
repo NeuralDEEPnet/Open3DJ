@@ -206,8 +206,10 @@ test("Build it keeps Stop usable while it waits for a model check", () => {
   const wait = handler.indexOf("await checking;");
   assert.ok(wait > 0, "Build it waits for the check");
   assert.ok(handler.lastIndexOf("stop.disabled = false;", wait) >= 0, "Stop is turned on before Build it waits for a check");
+  assert.match(handler.slice(0, wait), /const waits = checkPending\(\);\s*if \(waits\) \{\s*stop\.disabled = false;/, "Stop is turned on exactly when a check is still waiting");
   const gaveUp = handler.slice(wait, handler.indexOf("return;", wait));
-  assert.match(gaveUp, /stop\.disabled = true;/, "Stop is turned off again when Build it does not go ahead");
+  assert.match(gaveUp, /if \(!checkPending\(\)\) \{\s*stop\.disabled = true;/, "Stop is turned off when Build it does not go ahead, unless a newer check waits");
+  assert.doesNotMatch(gaveUp.replace(/if \(!checkPending\(\)\) \{\s*stop\.disabled = true;/, ""), /stop\.disabled = true;/, "nothing else turns Stop off there");
 });
 
 test("a key refused while none was entered asks for one, on both the check and the prompt", () => {
