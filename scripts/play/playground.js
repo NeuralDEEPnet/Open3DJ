@@ -321,6 +321,7 @@ function settle(change) {
 let building = Promise.resolve();
 function build(change = {}) {
   clearTimeout(settling);
+  settling = undefined;
   Object.assign(params, change);
   refit = true; // a new size may not fit the old view
   building = building.then(async () => {
@@ -350,6 +351,8 @@ function build(change = {}) {
 }
 
 async function download(format) {
+  // A slider change that is still settling builds first, so the file and its revision match.
+  if (settling !== undefined) build();
   await building;
   if (!model) return;
   status.textContent = `Making the ${format.toUpperCase()} file...`;
