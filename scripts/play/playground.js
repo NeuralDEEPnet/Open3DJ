@@ -114,13 +114,14 @@ const key = el("input", { type: "password", id: "play-key", autocomplete: "off",
 const models = el("select", { id: "play-model", ariaLabel: "Model", disabled: true });
 const send = el("button", { type: "button", textContent: "Build it" });
 const stop = el("button", { type: "button", textContent: "Stop", disabled: true });
+const fresh = el("button", { type: "button", textContent: "New conversation" });
 const copy = el("button", { type: "button", textContent: "Copy for another AI" });
 const reply = el("p", { id: "play-reply", role: "log" });
 const prompting = el(
   "div",
   { id: "play-prompt" },
   el("label", {}, "Describe what to build", ask_),
-  el("div", { className: "row" }, send, stop, copy),
+  el("div", { className: "row" }, send, stop, fresh, copy),
   el("label", {}, "Your Claude API key", key),
   models,
   el("p", { className: "muted", textContent: "Your request and the script go from this tab to api.anthropic.com, billed to your key. The key is not saved and never reaches our servers." }),
@@ -153,7 +154,7 @@ send.addEventListener("click", async () => {
   if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
   if (!api) return void (reply.textContent = "Add your Claude API key below, or use Copy for another AI.");
   abort = new AbortController();
-  send.disabled = true;
+  send.disabled = fresh.disabled = true;
   stop.disabled = false;
   reply.textContent = "";
   try {
@@ -171,15 +172,21 @@ send.addEventListener("click", async () => {
         return runEdited();
       },
     });
-    if (end !== "done") reply.textContent += ` (stopped: ${end})`;
+    // A declined reply is dropped, as it is from the conversation.
+    if (end.reason === "refusal") reply.textContent = end.message;
+    else if (end.message) reply.textContent += ` ${end.message}`;
   } catch (e) {
     reply.textContent = abort.signal.aborted ? "Stopped." : api.client.redact(e.message);
   } finally {
-    send.disabled = false;
+    send.disabled = fresh.disabled = false;
     stop.disabled = true;
   }
 });
 stop.addEventListener("click", () => abort?.abort());
+fresh.addEventListener("click", () => {
+  history_.length = 0;
+  reply.textContent = "New conversation: Claude no longer sees the earlier prompts. The script in the editor stays.";
+});
 copy.addEventListener("click", async () => {
   const want = ask_.value.trim() || "(describe your part here)";
   await navigator.clipboard.writeText(`Write one Open3DJ script for this request: ${want}\nReturn only the script. Units are mm, Z is up.\n\n${await docs()}`);

@@ -17,22 +17,38 @@ test("the playground answers the viewer before it waits for anything", () => {
 });
 
 const sse = (events: unknown[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
-const reply = (block: any, delta: unknown, stop_reason: string) =>
+type Block = [block: unknown, delta: unknown];
+const call = (id: string, json: string): Block => [{ type: "tool_use", id, name: "build", input: {} }, { type: "input_json_delta", partial_json: json }];
+const text = (t: string): Block => [{ type: "text", text: "" }, { type: "text_delta", text: t }];
+/** One streamed reply with these blocks and stop reason. */
+const reply = (blocks: Block[], stop_reason: string) =>
   sse([
     { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } },
-    { type: "content_block_start", index: 0, content_block: block },
-    { type: "content_block_delta", index: 0, delta },
-    { type: "content_block_stop", index: 0 },
+    ...blocks.flatMap(([content_block, delta], index) => [
+      { type: "content_block_start", index, content_block },
+      { type: "content_block_delta", index, delta },
+      { type: "content_block_stop", index },
+    ]),
     { type: "message_delta", delta: { stop_reason }, usage: { output_tokens: 1 } },
     { type: "message_stop" },
   ]);
+const ok = async () => ({ ok: true, model: { report: { status: "ok" } } });
+
+/** One prompt against scripted replies: how it ended and every request body. */
+async function turn(answers: Response[], history: any[] = [], build: (s: string) => Promise<unknown> = ok) {
+  const sent: any[] = [];
+  const { client } = llm.connect("test-key-not-real", async (_url: URL, init: any) => (sent.push(JSON.parse(init.body)), answers.shift()!));
+  const end = await llm.designTurn({ client, model: { id: "m" }, docs: "", history, request: "a part", script: "", build, say: () => {} });
+  return { end, sent };
+}
+
+/** The API's rule: every tool_use is answered by a tool_result in the next message. */
+const unanswered = (messages: any[]) =>
+  messages.flatMap((m, i) => (m.role === "assistant" ? m.content.filter((b: any) => b.type === "tool_use" && !messages[i + 1]?.content?.some?.((r: any) => r.tool_use_id === b.id)) : []));
 
 test("a prompt builds the model's script and returns the report to the API", async () => {
   const sent: any[] = [];
-  const answers = [
-    reply({ type: "tool_use", id: "toolu_1", name: "build", input: {} }, { type: "input_json_delta", partial_json: '{"script":"return box(1,1,1);"}' }, "tool_use"),
-    reply({ type: "text", text: "" }, { type: "text_delta", text: "Built a cube." }, "end_turn"),
-  ];
+  const answers = [reply([call("toolu_1", '{"script":"return box(1,1,1);"}')], "tool_use"), reply([text("Built a cube.")], "end_turn")];
   const { client } = llm.connect("test-key-not-real", async (url: URL, init: any) => {
     sent.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
     return answers.shift()!;
@@ -45,7 +61,7 @@ test("a prompt builds the model's script and returns the report to the API", asy
     build: async (s: string) => (built.push(s), { ok: true, model: { report: { status: "ok" } } }),
     say: (t: string) => (said += t),
   });
-  assert.equal(end, "done");
+  assert.equal(end.reason, "done");
   assert.deepEqual(built, ["return box(1,1,1);"]);
   assert.equal(said, "Built a cube.");
   assert.equal(sent[0].url, "https://api.anthropic.com/v1/messages");
@@ -59,4 +75,37 @@ test("a failed request leaves the conversation as it was", async () => {
   const history: unknown[] = [];
   await assert.rejects(llm.designTurn({ client, model: { id: "m" }, docs: "", history, request: "x", script: "", build: async () => ({}), say: () => {} }));
   assert.equal(history.length, 0);
+});
+
+test("each call gets its own result, and a failed build goes back as an error", async () => {
+  const history: any[] = [];
+  const build = async (s: string) => (s === "good" ? ok() : { ok: false, error: { code: "SCRIPT_ERROR", message: "boom" } });
+  const { end, sent } = await turn([reply([call("toolu_a", '{"script":"good"}'), call("toolu_b", '{"script":"bad"}')], "tool_use"), reply([text("Fixed.")], "end_turn")], history, build);
+  assert.equal(end.reason, "done");
+  const results = sent[1].messages.at(-1).content;
+  assert.deepEqual(results.map((r: any) => [r.tool_use_id, r.is_error]), [["toolu_a", false], ["toolu_b", true]]);
+  assert.match(results[1].content, /SCRIPT_ERROR/);
+  assert.deepEqual(unanswered(history), []);
+});
+
+test("a reply cut off inside a call is answered as not run, and a shorter call is asked for once", async () => {
+  const history: any[] = [];
+  const built: string[] = [];
+  const cut = (id: string) => reply([text("Here it is."), call(id, '{"script":"return box(')], "max_tokens");
+  const { end, sent } = await turn([cut("toolu_cut1"), cut("toolu_cut2")], history, async (s) => (built.push(s), ok()));
+  assert.equal(end.reason, "max_tokens");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(built, []);
+  const closed = sent[1].messages.at(-1).content[0];
+  assert.deepEqual([closed.tool_use_id, closed.is_error], ["toolu_cut1", true]);
+  assert.match(closed.content, /^not run/);
+  assert.deepEqual(unanswered(history), [], "the next prompt would get HTTP 400");
+});
+
+test("a refused prompt leaves the conversation as it was", async () => {
+  const before = [{ role: "user", content: "a box" }, { role: "assistant", content: [{ type: "text", text: "Done." }] }];
+  const history = structuredClone(before);
+  const { end } = await turn([reply([text("I can't help with")], "refusal")], history);
+  assert.equal(end.reason, "refusal");
+  assert.deepEqual(history, before);
 });

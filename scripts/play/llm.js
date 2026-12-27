@@ -36,35 +36,82 @@ export function connect(apiKey, fetchImpl = (...a) => fetch(...a)) {
   return { client, models: () => listModels(client) };
 }
 
-/** One prompt. history grows only when the turn ends well, so a failed turn can be retried. */
+/**
+ * One prompt; returns {reason, message?}. The rules are Engine A's (packages/agent/src/api-engine.ts):
+ * every tool_use gets a tool_result, also when it does not run, so the next request is always
+ * valid; a refused prompt leaves the history as it was; a prompt that got no reply is left out,
+ * and once a round has a reply the model's work stays. The last round's builds still run, so
+ * the page shows the model's latest script.
+ */
 export async function designTurn({ client, model, docs, history, request, script, build, say, signal }) {
   const messages = [...history, { role: "user", content: `${request}\n\nThe script in the editor now:\n${script}` }];
   const system = [{ type: "text", text: `${PREAMBLE}\n\n${docs}`, cache_control: { type: "ephemeral" } }];
+  const keep = (end) => (history.splice(0, history.length, ...messages), end);
+  const close = (uses, text) => {
+    if (uses.length > 0) messages.push({ role: "user", content: uses.map((u) => ({ type: "tool_result", tool_use_id: u.id, content: text, is_error: true })) });
+  };
+  let askedShorter = false;
   for (let round = 1; round <= MAX_ROUNDS; round++) {
-    const body = JSON.stringify({ model: model.id, max_tokens: Math.min(model.max_tokens ?? MAX_TOKENS, MAX_TOKENS), system, tools: [TOOL], messages, stream: true });
-    const reply = await client.stream("/v1/messages", body, { signal });
-    const acc = new MessageAccumulator();
-    for await (const event of readSse(reply.body)) {
-      for (const u of acc.apply(JSON.parse(event.data))) if (u.type === "text") say(u.delta);
+    let final;
+    try {
+      const body = JSON.stringify({ model: model.id, max_tokens: Math.min(model.max_tokens ?? MAX_TOKENS, MAX_TOKENS), system, tools: [TOOL], messages, stream: true });
+      const reply = await client.stream("/v1/messages", body, { signal });
+      const acc = new MessageAccumulator();
+      for await (const event of readSse(reply.body)) {
+        for (const u of acc.apply(JSON.parse(event.data))) if (u.type === "text") say(u.delta);
+      }
+      final = acc.finish();
+    } catch (e) {
+      if (round > 1) keep();
+      throw e;
     }
-    const final = acc.finish();
-    messages.push(final.message);
+    if (final.stop_reason === "refusal") return { reason: "refusal", message: "Claude declined this request. It was left out of the conversation: rephrase it to go on." };
+    // An empty assistant message would make the next request invalid; it adds nothing.
+    if (final.message.content.length > 0) messages.push(final.message);
     const uses = final.message.content.filter((b) => b.type === "tool_use");
-    if (final.stop_reason !== "tool_use" || uses.length === 0) {
-      history.splice(0, history.length, ...messages);
-      return final.stop_reason === "end_turn" ? "done" : (final.stop_reason ?? "stopped");
+    switch (final.stop_reason) {
+      case "tool_use":
+        if (uses.length === 0) return keep({ reason: "done" });
+        messages.push({ role: "user", content: await runBuilds(uses, final.inputs, build, signal) });
+        continue;
+      case "max_tokens":
+        close(uses, "not run: the reply reached its output token limit while writing this call, so its input may be cut off. Make the call again with a shorter script.");
+        if (uses.length > 0 && !askedShorter && round < MAX_ROUNDS) {
+          askedShorter = true;
+          continue;
+        }
+        return keep({ reason: "max_tokens", message: "The reply reached its output token limit." });
+      case "model_context_window_exceeded":
+        close(uses, "not run: the conversation reached the model's context window while this call was written.");
+        return keep({ reason: "context_window", message: "The conversation is full. Press New conversation to go on." });
+      case "pause_turn":
+        continue;
+      case "end_turn":
+      case "stop_sequence":
+        close(uses, "not run: the reply ended without waiting for tool results.");
+        return keep({ reason: "done" });
+      default:
+        close(uses, "not run: the reply ended in a way the playground does not know.");
+        return keep({ reason: "error", message: "The reply ended in a way the playground does not know." });
     }
-    const results = [];
-    for (const use of uses) {
-      const input = final.inputs.get(use.id);
-      const source = input?.ok === false ? undefined : use.input?.script;
-      let result = { ok: false, error: { code: "BAD_INPUT", message: "build needs a complete script" } };
-      if (typeof source === "string" && !signal?.aborted) result = await build(source);
-      const text = JSON.stringify(result.ok ? result.model.report : result.error).slice(0, MAX_REPORT_CHARS);
-      results.push({ type: "tool_result", tool_use_id: use.id, content: text, is_error: !result.ok });
-    }
-    messages.push({ role: "user", content: results });
   }
-  history.splice(0, history.length, ...messages);
-  return "max_rounds";
+  return keep({ reason: "max_rounds", message: `This prompt used its ${MAX_ROUNDS} rounds. Send another prompt to go on.` });
+}
+
+/** The builds one reply asked for, one after the other: one tool_result per call, in order. */
+async function runBuilds(uses, inputs, build, signal) {
+  const results = [];
+  for (const use of uses) {
+    let content;
+    let ok = false;
+    if (signal?.aborted) content = "not run: stopped by the person.";
+    else if (inputs.get(use.id)?.error || typeof use.input?.script !== "string") content = "not run: build needs one JSON object with the complete script.";
+    else {
+      const result = await build(use.input.script);
+      ok = result.ok === true;
+      content = JSON.stringify(ok ? result.model.report : result.error).slice(0, MAX_REPORT_CHARS);
+    }
+    results.push({ type: "tool_result", tool_use_id: use.id, content, is_error: !ok });
+  }
+  return results;
 }
