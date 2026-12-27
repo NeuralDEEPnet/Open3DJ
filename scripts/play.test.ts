@@ -34,11 +34,15 @@ const reply = (blocks: Block[], stop_reason: string) =>
   ]);
 const ok = async () => ({ ok: true, model: { report: { status: "ok" } } });
 
-/** One prompt against scripted replies: how it ended and every request body. */
-async function turn(answers: Response[], history: any[] = [], build: (s: string) => Promise<unknown> = ok) {
+/** One prompt against scripted replies: how it ended ({error} when it threw) and every request body. */
+async function turn(answers: Response[], history: any[] = [], build: (s: string) => Promise<unknown> = ok, signal?: AbortSignal) {
   const sent: any[] = [];
-  const { client } = llm.connect("test-key-not-real", async (_url: URL, init: any) => (sent.push(JSON.parse(init.body)), answers.shift()!));
-  const end = await llm.designTurn({ client, model: { id: "m" }, docs: "", history, request: "a part", script: "", build, say: () => {} });
+  const { client } = llm.connect("test-key-not-real", async (_url: URL, init: any) => {
+    if (init.signal?.aborted) throw init.signal.reason; // as fetch does: nothing is sent
+    sent.push(JSON.parse(init.body));
+    return answers.shift()!;
+  });
+  const end = await llm.designTurn({ client, model: { id: "m" }, docs: "", history, request: "a part", script: "", build, say: () => {}, signal }).catch((error: unknown) => ({ error }));
   return { end, sent };
 }
 
@@ -111,6 +115,42 @@ test("a reply cut off inside a call is answered as not run, and a shorter call i
   assert.deepEqual([closed.tool_use_id, closed.is_error], ["toolu_cut1", true]);
   assert.match(closed.content, /^not run/);
   assert.deepEqual(unanswered(history), [], "the next prompt would get HTTP 400");
+});
+
+test("a request that fails after a round keeps that round's work, and the history stays valid", async () => {
+  const history: any[] = [];
+  const refused = new Response('{"error":{"type":"invalid_request_error","message":"no"}}', { status: 400 });
+  const { end, sent } = await turn([reply([call("toolu_r1", '{"script":"one"}')], "tool_use"), refused], history);
+  assert.match(String(end.error?.message), /HTTP 400/);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(history.map((m) => m.role), ["user", "assistant", "user"], "the prompt, the call and its result");
+  assert.deepEqual(unanswered(history), []);
+});
+
+test("Stop during a build: the calls after it are not run and nothing more is sent", async () => {
+  const history: any[] = [];
+  const stopping = new AbortController();
+  const build = async () => (stopping.abort(new Error("stopped by the person")), ok());
+  const answers = [reply([call("toolu_s1", '{"script":"one"}'), call("toolu_s2", '{"script":"two"}')], "tool_use"), reply([text("never")], "end_turn")];
+  const { end, sent } = await turn(answers, history, build, stopping.signal);
+  assert.match(String(end.error?.message), /stopped by the person/);
+  assert.equal(sent.length, 1, "no request after Stop");
+  const results = history.at(-1).content;
+  assert.deepEqual(results.map((r: any) => [r.tool_use_id, r.is_error]), [["toolu_s1", false], ["toolu_s2", true]]);
+  assert.match(results[1].content, /^not run: stopped/);
+  assert.deepEqual(unanswered(history), []);
+});
+
+test("a prompt that keeps building ends after MAX_ROUNDS, with every build run and answered", async () => {
+  const history: any[] = [];
+  const built: string[] = [];
+  const answers = Array.from({ length: llm.MAX_ROUNDS + 1 }, (_, i) => reply([call(`toolu_m${i}`, `{"script":"s${i}"}`)], "tool_use"));
+  const { end, sent } = await turn(answers, history, async (s) => (built.push(s), ok()));
+  assert.equal(end.reason, "max_rounds");
+  assert.match(end.message, new RegExp(`${llm.MAX_ROUNDS} rounds`));
+  assert.equal(sent.length, llm.MAX_ROUNDS);
+  assert.equal(built.length, llm.MAX_ROUNDS, "the last round's build runs too");
+  assert.deepEqual(unanswered(history), []);
 });
 
 test("a key check that the field has moved past is dropped", async () => {
