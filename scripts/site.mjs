@@ -67,7 +67,7 @@ writeFileSync(join(play, "LICENSES.txt"), licences.join(`\n\n${"-".repeat(72)}\n
 const mainTag = '<script type="module" src="app/main.js"></script>';
 const viewer = viewerPage("playground").html;
 if (!viewer.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
-writeFileSync(join(play, "index.html"), viewer.replace("<head>", `<head>\n<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data: https://api.anthropic.com">`).replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
+writeFileSync(join(play, "index.html"), viewer.replace("<head>", `<head>\n<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data: https: http://localhost:* http://127.0.0.1:*">`).replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
 
 // ---- the project page -------------------------------------------------------------------
 
@@ -98,6 +98,7 @@ h2{margin:56px 0 16px;border-top:1px solid var(--line);padding-top:24px}
 .lead{font-size:1.3rem;max-width:36ch;color:var(--dim)}
 .button{display:inline-block;margin:24px 0 32px;padding:12px 22px;background:var(--accent);color:#04121a;border-radius:6px;font-weight:600;text-decoration:none}
 .button.second{margin-left:8px;background:none;color:var(--accent);border:1px solid var(--line)}
+.cmd{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 20px}.cmd label{flex:1 0 100%}.cmd input{flex:1;max-width:28rem;padding:12px;font:1rem ui-monospace,Consolas,monospace;color:var(--text);background:var(--panel);border:1px solid var(--accent);border-radius:6px}.cmd .button{margin:0;border:0;font:600 1rem system-ui,sans-serif;cursor:pointer}
 .hint{color:var(--dim);font-size:.95rem;max-width:62ch;margin:-12px 0 28px}
 img{display:block;width:100%;height:auto}
 .shot{border:1px solid var(--line);border-radius:10px}
@@ -114,6 +115,12 @@ footer{color:var(--dim);border-top:1px solid var(--line);margin-top:56px}
 <header>
 <h1>Open3DJ</h1>
 <p class="lead">Open-source CAD that AI agents and people use to design precise, checked parts and assemblies, on your own computer.</p>
+<form class="cmd" action="play/" method="get">
+<label for="cmd">Make a shape: type a command and press Enter</label>
+<input id="cmd" name="cmd" placeholder="box 40 20 5" autocomplete="off" spellcheck="false" required>
+<button class="button" type="submit">Build</button>
+</form>
+<p class="hint">Also: cylinder 20 30, cone 20 10 15, sphere 12, torus 40 6, tube 20 14 30. Sizes are in mm.</p>
 <a class="button" href="play/">Try it in your browser</a>
 <a class="button second" href="${repo}">Get it on GitHub</a>
 <p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer; your scripts are not uploaded. The first visit loads about 22 MB.</p>

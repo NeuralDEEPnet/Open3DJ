@@ -1,8 +1,8 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
 // viewer runs unchanged and nothing leaves this computer.
-import { command } from "./cli.js";
-import { connect, designTurn } from "./m/scripts/play/llm.js";
+import { command, linked } from "./cli.js";
+import { chatModels, connect, connectOpenAI, designTurn, findLocal, openaiTurn, providerFor } from "./m/scripts/play/llm.js";
 
 const realFetch = window.fetch.bind(window);
 const examples = await (await realFetch("examples.json")).json();
@@ -112,6 +112,7 @@ async function enter() {
   cli.value = "";
   answer.textContent = `> ${line}`;
   code.value = next.script;
+  name = "shape"; // downloads are not named after the example that was open
   const result = await runEdited();
   // A change the kernel refuses (a fillet too big, say) is taken back, so the next one works.
   if (!result.ok && code.value === next.script) {
@@ -130,11 +131,29 @@ cli.addEventListener("keydown", (e) => {
   cli.value = typed[at] ?? "";
 });
 
-// ---- prompting with the visitor's own key -----------------------------------------------
+// ---- prompting with the visitor's own model ----------------------------------------------
 
 const ask_ = el("textarea", { id: "play-ask", ariaLabel: "Describe what to build", placeholder: "A wall hook for a 30 mm rail, two M4 screw holes..." });
-const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: "sk-ant-..." });
-const models = el("select", { id: "play-model", ariaLabel: "Model", disabled: true });
+// [name, address, key placeholder]. Claude has its own API; the others speak OpenAI's.
+const PROVIDERS = [
+  ["Claude", "", "sk-ant-..."],
+  ["OpenAI", "https://api.openai.com/v1", "sk-..."],
+  ["OpenRouter", "https://openrouter.ai/api/v1", "sk-or-..."],
+  ["Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "API key"],
+  ["Ollama on this computer", "http://localhost:11434/v1", "not needed"],
+  ["LM Studio on this computer", "http://localhost:1234/v1", "not needed"],
+  ["Other OpenAI-compatible", "https://", "API key, if it needs one"],
+];
+const provider = el("select", { id: "play-provider" }, ...PROVIDERS.map(([label], i) => el("option", { value: i, textContent: label })));
+const address = el("input", { type: "text", id: "play-url", spellcheck: false, autocomplete: "off" });
+const addressRow = el("label", { hidden: true }, "Server address", address);
+const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: PROVIDERS[0][2] });
+const connectButton = el("button", { type: "button", id: "play-connect", textContent: "Connect" });
+const localButton = el("button", { type: "button", id: "play-local", textContent: "Find a local model" });
+const models = el("input", { type: "text", id: "play-model", ariaLabel: "Model", placeholder: "Model (connect first)", spellcheck: false, autocomplete: "off" });
+models.setAttribute("list", "play-models");
+const modelList = el("datalist", { id: "play-models" });
+const note = el("p", { className: "muted" });
 const send = el("button", { type: "button", textContent: "Build it" });
 const stop = el("button", { type: "button", textContent: "Stop", disabled: true });
 const copy = el("button", { type: "button", textContent: "Copy for another AI" });
@@ -144,9 +163,13 @@ const prompting = el(
   { id: "play-prompt" },
   el("label", {}, "Describe what to build", ask_),
   el("div", { className: "row" }, send, stop, copy),
-  el("label", {}, "Your Claude API key", key),
+  el("label", {}, "AI model", provider),
+  addressRow,
+  el("label", {}, "API key", key),
+  el("div", { className: "row" }, connectButton, localButton),
   models,
-  el("p", { className: "muted", textContent: "Your request and the script go from this tab to api.anthropic.com, billed to your key. The key is not saved and never reaches our servers." }),
+  modelList,
+  note,
   reply,
 );
 
@@ -156,33 +179,106 @@ let abort;
 const history_ = [];
 const docs = async () => (await realFetch("dsl.md")).text();
 
-key.addEventListener("change", async () => {
+function explain() {
+  const local = address.value.startsWith("http://");
+  const where = provider.value === "0" ? "api.anthropic.com" : address.value;
+  note.textContent = `Your request and the script go from this tab to ${where}. A key is not saved and never reaches our servers.`;
+  if (local) note.textContent += ` Allow this page on the model server (Ollama: set OLLAMA_ORIGINS=${location.origin}. LM Studio: turn on CORS), allow the browser's local network prompt, and give the model a context of at least 32k.`;
+}
+
+// A key belongs to one address: changing either forgets the key, the models and the chat.
+function reset() {
   api = undefined;
-  models.disabled = true;
-  if (!key.value.trim()) return;
-  try {
-    const next = connect(key.value.trim());
-    listed = await next.models();
-    models.replaceChildren(...listed.map((m) => el("option", { value: m.id, textContent: m.display_name })));
-    models.disabled = false;
-    api = next;
-    reply.textContent = "Key accepted. Pick a model and describe your part.";
-  } catch (e) {
-    reply.textContent = e.message;
-  }
+  key.value = "";
+  models.value = "";
+  modelList.replaceChildren();
+  history_.length = 0;
+  reply.textContent = "";
+  explain();
+}
+function choose(index, url = PROVIDERS[index][1]) {
+  provider.value = index;
+  address.value = url;
+  addressRow.hidden = !url;
+  key.placeholder = PROVIDERS[index][2];
+}
+provider.addEventListener("change", () => {
+  choose(provider.value);
+  reset();
 });
+address.addEventListener("change", reset);
+
+// The provider and address are remembered in this browser; a key never is.
+try {
+  const [index, url] = JSON.parse(localStorage.getItem("open3dj-model")) ?? [];
+  if (PROVIDERS[index]) choose(index, url);
+} catch {}
+explain();
+
+localButton.addEventListener("click", async () => {
+  reply.textContent = "Looking for Ollama and LM Studio on this computer...";
+  const local = PROVIDERS.map((p, i) => [i, p[1]]).filter(([, url]) => url.startsWith("http://"));
+  const found = await findLocal(local.map(([, url]) => url));
+  const hit = local.find(([, url]) => url === found);
+  if (!hit) return void (reply.textContent = `None answered. Start one, and allow this page: set OLLAMA_ORIGINS=${location.origin} for Ollama, or turn on CORS in LM Studio.`);
+  choose(hit[0]);
+  reset();
+  await join();
+});
+
+async function join() {
+  api = undefined;
+  const secret = key.value.trim();
+  // A key that names its provider goes only there, whatever the list shows.
+  const named = PROVIDERS.findIndex(([label]) => label === providerFor(secret));
+  if (named >= 0 && named !== Number(provider.value)) {
+    choose(named);
+    reset();
+    key.value = secret;
+  }
+  try {
+    let next;
+    if (provider.value === "0") {
+      if (!secret) return void (reply.textContent = "Add your Claude API key.");
+      next = connect(secret);
+      listed = await next.models();
+    } else {
+      next = connectOpenAI(address.value, secret);
+      // Some servers have no model list: the name can still be typed.
+      listed = await next.models().then((ids) => chatModels(ids).map((id) => ({ id })), (e) => {
+        if (e.status === 404) return [];
+        throw e;
+      });
+    }
+    modelList.replaceChildren(...listed.map((m) => el("option", { value: m.id, label: m.display_name ?? m.id })));
+    models.value = listed[0]?.id ?? "";
+    api = next;
+    try {
+      localStorage.setItem("open3dj-model", JSON.stringify([Number(provider.value), address.value]));
+    } catch {}
+    reply.textContent = listed.length ? "Connected. Pick a model and describe your part." : "Connected. Type the model name.";
+  } catch (e) {
+    const blocked = e instanceof TypeError ? " The browser could not reach it. Check the address, and that the server allows this page." : "";
+    reply.textContent = `${e.message}${blocked}`;
+  }
+}
+key.addEventListener("change", join);
+connectButton.addEventListener("click", join);
 
 send.addEventListener("click", async () => {
   if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
-  if (!api) return void (reply.textContent = "Add your Claude API key below, or use Copy for another AI.");
+  if (!api) return void (reply.textContent = "Connect a model below, or use Copy for another AI.");
+  const model = models.value.trim();
+  if (!model) return void (reply.textContent = "Type or pick a model name.");
   abort = new AbortController();
   send.disabled = true;
   stop.disabled = false;
   reply.textContent = "";
   try {
-    const end = await designTurn({
-      client: api.client,
-      model: listed.find((m) => m.id === models.value),
+    const claude = "client" in api;
+    const end = await (claude ? designTurn : openaiTurn)({
+      client: claude ? api.client : api,
+      model: claude ? (listed.find((m) => m.id === model) ?? { id: model }) : model,
       docs: await docs(),
       history: history_,
       request: ask_.value.trim(),
@@ -196,7 +292,7 @@ send.addEventListener("click", async () => {
     });
     if (end !== "done") reply.textContent += ` (stopped: ${end})`;
   } catch (e) {
-    reply.textContent = abort.signal.aborted ? "Stopped." : api.client.redact(e.message);
+    reply.textContent = abort.signal.aborted ? "Stopped." : (api.client ?? api).redact(e.message);
   } finally {
     send.disabled = false;
     stop.disabled = true;
@@ -328,4 +424,12 @@ panel.addEventListener("keydown", (e) => e.stopPropagation());
 document.getElementById("tree-panel").prepend(panel);
 document.getElementById("status-link").title = "Everything runs in this tab";
 document.getElementById("project-name").textContent = "playground";
-open(name);
+
+// The front page's command box opens the playground with ?cmd=.
+const asked = new URLSearchParams(location.search).get("cmd");
+const first = linked(asked);
+if (asked && !first) answer.textContent = `"${asked.slice(0, 80)}" is not a shape command. Type help, then Enter.`;
+if (first) {
+  cli.value = first;
+  enter();
+} else open(name);

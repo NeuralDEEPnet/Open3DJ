@@ -26,7 +26,7 @@ Not yet: there is no desktop app. Nothing is published to npm (the name is pendi
 ### Try it
 
 **In the browser, with nothing to install:** [open3dj.neuraldeep.net](https://open3dj.neuraldeep.net). The viewer, the script sandbox and the geometry kernel run in your browser. Change a dimension or edit a script, then download STEP, STL, 3MF or GLB. The first visit loads about 22 MB. `npm run build` makes the site in `dist/` (see `scripts/site.mjs` and `scripts/play/`). The command line, project revisions and the MCP server need the local install. Type `box 40 20 5` and then `hole 6` on its command line to make your own shape.
-You can also describe a part there and have Claude build it, with your own Claude API key.
+You can also describe a part there and have a model build it: Claude, any OpenAI-compatible service with your own key, or a local model in Ollama or LM Studio. The front page has a command box for new shapes.
 
 **On your computer:** you need [Node.js 24](https://nodejs.org) and git.
 

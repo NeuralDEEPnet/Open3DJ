@@ -50,3 +50,52 @@ test("a failed request leaves the conversation as it was", async () => {
   await assert.rejects(llm.designTurn({ client, model: { id: "m" }, docs: "", history, request: "x", script: "", build: async () => ({}), say: () => {} }));
   assert.equal(history.length, 0);
 });
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const turn = (client: unknown, extra: object) => llm.openaiTurn({ client, model: "m", docs: "DOCS", history: [], request: "a cube", script: "", say: () => {}, ...extra });
+
+test("an OpenAI-compatible model builds through the tool, with the key sent only as a header", async () => {
+  const sent: any[] = [];
+  const answers = [
+    json({ choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "build", arguments: '{"script":"return box(1,1,1);"}' } }] } }] }),
+    json({ choices: [{ message: { role: "assistant", content: "Done." } }] }),
+  ];
+  const client = llm.connectOpenAI("https://example.test/v1/", "test-key-not-real", async (url: string, init: any) => (sent.push({ url, init }), answers.shift()!));
+  const built: string[] = [];
+  assert.equal(await turn(client, { build: async (s: string) => (built.push(s), { ok: true, model: { report: {} } }) }), "done");
+  assert.deepEqual(built, ["return box(1,1,1);"]);
+  assert.equal(sent[0].url, "https://example.test/v1/chat/completions");
+  assert.equal(sent[0].init.headers.authorization, "Bearer test-key-not-real");
+  assert.equal(sent[0].init.redirect, "error");
+  assert.doesNotMatch(sent[0].init.body, /test-key/);
+});
+
+test("a local model without tools needs no key and may answer with a code block", async () => {
+  const sent: any[] = [];
+  const answers = [json({ error: "model does not support tools" }, 400), json({ choices: [{ message: { role: "assistant", content: "```js\nreturn box(2,2,2);\n```" } }] })];
+  const client = llm.connectOpenAI("http://localhost:11434/v1", "", async (_: string, init: any) => (sent.push(init), answers.shift()!));
+  const built: string[] = [];
+  assert.equal(await turn(client, { build: async (s: string) => (built.push(s), { ok: true, model: { report: {} } }) }), "done");
+  assert.deepEqual(built, ["return box(2,2,2);\n"]);
+  assert.equal(sent[1].headers.authorization, undefined);
+  assert.ok(!("tools" in JSON.parse(sent[1].body)));
+});
+
+test("a key is never sent over plain http to another computer, or shown in an error", async () => {
+  assert.throws(() => llm.connectOpenAI("http://192.168.1.5:11434/v1", "k"), /https/);
+  const client = llm.connectOpenAI("https://example.test/v1", "test-key-not-real", async () => new Response("bad key test-key-not-real", { status: 401 }));
+  await assert.rejects(client.models(), (e: Error) => !e.message.includes("test-key-not-real") && /401/.test(e.message));
+});
+
+test("a key names its provider only when the prefix is unmistakable, and a local server is found", async () => {
+  assert.equal(llm.providerFor("sk-ant-x"), "Claude");
+  assert.equal(llm.providerFor("sk-or-x"), "OpenRouter");
+  assert.equal(llm.providerFor("AIzax"), "Google Gemini");
+  assert.equal(llm.providerFor("sk-x"), "");
+  assert.deepEqual(llm.chatModels(["llama3", "nomic-embed-text", "whisper-1"]), ["llama3"]);
+  const only1234 = async (url: string) => {
+    if (!url.startsWith("http://localhost:1234/")) throw new TypeError("refused");
+    return json({ data: [{ id: "qwen" }] });
+  };
+  assert.equal(await llm.findLocal(["http://localhost:11434/v1", "http://localhost:1234/v1"], only1234), "http://localhost:1234/v1");
+});

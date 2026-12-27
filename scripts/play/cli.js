@@ -83,3 +83,9 @@ export function command(line, script) {
     return { message: e.message };
   }
 }
+
+/** The line a link may run (?cmd=). Only a named shape with sizes, never an expression. */
+export function linked(query) {
+  const text = (query ?? "").trim();
+  return /^(box|cylinder|cone|sphere|torus|tube)(?:[ x]+[\d.]+)+$/.test(text) ? text : "";
+}

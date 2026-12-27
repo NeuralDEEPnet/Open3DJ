@@ -10,7 +10,7 @@ import { createPool, deviceInventory } from "@open3dj/compute";
 import { createHandlers } from "@open3dj/mcp";
 import { ROOT } from "./lib.ts";
 
-const { command } = (await import(pathToFileURL(join(ROOT, "scripts", "play", "cli.js")).href)) as any;
+const { command, linked } = (await import(pathToFileURL(join(ROOT, "scripts", "play", "cli.js")).href)) as any;
 
 const root = mkdtempSync(join(tmpdir(), "o3j-cli-test-"));
 const poolOptions = { size: 1, log: () => {} };
@@ -64,4 +64,10 @@ test("a line the command line cannot use says what to type", () => {
   assert.match(command("box 40 -2 5", "").message, /box W D H/);
   assert.match(command("make me a car", "").message, /help/);
   assert.match(command("undo", command("box 1 1 1", "").script).message, /Nothing to undo/);
+});
+
+test("a link runs a shape command and nothing else", () => {
+  assert.equal(linked(" box 40 20 5 "), "box 40 20 5");
+  assert.equal(linked("cylinder 20 30"), "cylinder 20 30");
+  for (const bad of [null, "", "hole 6", "box", "ngon(6, 10)", "box 1 1 1\nwhile (true) {}", "box 1 1 1; x"]) assert.equal(linked(bad), "");
 });
