@@ -132,9 +132,10 @@ const prompting = el(
 );
 
 let keys; // llm.js keyField: only the key now in the field is ever used
-let checked = ""; // the key the last check was for
+let checked = ""; // the key the last check was for, or null once it was dropped
 let checking = Promise.resolve(); // the last check; it never rejects
 let abort;
+let running = false; // a prompt is running
 const history_ = [];
 // The DSL reference, loaded ahead: Copy for another AI can then write the clipboard within
 // the click itself, as some browsers require, and every prompt reuses it.
@@ -146,24 +147,40 @@ const moveFocus = (from, to) => {
   if (document.activeElement === from || document.activeElement === document.body) to.focus();
 };
 
-function checkKey() {
-  const value = (checked = key.value.trim());
+/** The field no longer holds the checked key: stop a prompt that runs on it, forget its models. */
+function forgetKey() {
+  checked = null;
+  keys?.cancel();
+  models.replaceChildren();
   models.disabled = true;
+  if (!running) reply.textContent = "";
+}
+
+function checkKey() {
+  forgetKey();
+  const value = key.value.trim();
+  if (!value) return void (checking = Promise.resolve());
+  checked = value;
   checking = (async () => {
     let m;
     try {
       m = await loadLlm();
+      if (checked !== value) return; // the field moved on while prompting loaded
       keys ??= m.keyField();
       if (!(await keys.check(value))) return;
       models.replaceChildren(...keys.list.map((x) => el("option", { value: x.id, textContent: x.display_name })));
       models.value = m.pickModel(keys.list)?.id ?? "";
       models.disabled = false;
-      reply.textContent = "Key accepted. Pick a model and describe your part.";
+      if (!running) reply.textContent = "Key accepted. Pick a model and describe your part.";
     } catch (e) {
-      reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
+      if (checked === value && !running) reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
     }
   })();
 }
+// Editing the key stops a prompt on the old one at once, before the field loses focus.
+key.addEventListener("input", () => {
+  if (key.value.trim() !== checked) forgetKey();
+});
 key.addEventListener("change", checkKey);
 
 send.addEventListener("click", async () => {
@@ -173,6 +190,7 @@ send.addEventListener("click", async () => {
   if (key.value.trim() !== checked) checkKey();
   await checking;
   const api = keys?.api;
+  const keySignal = keys?.signal; // aborts when the field stops holding this key
   const model = keys?.list.find((m) => m.id === models.value);
   if (!api || !model) {
     send.disabled = false;
@@ -182,7 +200,9 @@ send.addEventListener("click", async () => {
     return;
   }
   const m = await loadLlm();
+  running = true;
   abort = new AbortController();
+  const signal = AbortSignal.any([abort.signal, keySignal]);
   fresh.disabled = true;
   stop.disabled = false;
   moveFocus(send, stop);
@@ -195,7 +215,7 @@ send.addEventListener("click", async () => {
       history: history_,
       request: ask_.value.trim(),
       script: code.value,
-      signal: abort.signal,
+      signal,
       // Appended, so the log region announces only the new words, not the whole reply again.
       say: (text) => reply.append(text),
       build: (source) => {
@@ -207,8 +227,9 @@ send.addEventListener("click", async () => {
     if (end.reason === "refusal") reply.textContent = end.message;
     else if (end.message) reply.append(` ${end.message}`);
   } catch (e) {
-    reply.textContent = abort.signal.aborted ? "Stopped." : m.explain(e, api.client);
+    reply.textContent = !signal.aborted ? m.explain(e, api.client) : keySignal.aborted ? "Stopped: the key in the field changed." : "Stopped.";
   } finally {
+    running = false;
     send.disabled = fresh.disabled = false;
     stop.disabled = true;
     moveFocus(stop, send);

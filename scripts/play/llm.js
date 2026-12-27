@@ -37,16 +37,24 @@ export function connect(apiKey, fetchImpl = (...a) => fetch(...a)) {
 }
 
 /**
- * The key field. check(value) lists the models of a key; an answer for a key the field has
- * moved past is dropped (false), so only the key now in the field is ever used.
+ * The key field. check(value) lists the models of a key and cancel() drops the key. An answer
+ * for a key the field has moved past is dropped (false), and signal aborts as soon as the key
+ * it belongs to is replaced, cleared or cancelled, so a prompt that runs on that key stops:
+ * only the key now in the field is ever used.
  */
 export function keyField(open = connect) {
   let latest = 0;
-  const field = { api: undefined, list: [] };
+  let current = new AbortController();
+  const field = { api: undefined, list: [], signal: current.signal };
+  const drop = () => {
+    current.abort(new Error("the key in the field changed"));
+    current = new AbortController();
+    Object.assign(field, { api: undefined, list: [], signal: current.signal });
+    return ++latest;
+  };
+  field.cancel = () => void drop();
   field.check = async (value) => {
-    const mine = ++latest;
-    field.api = undefined;
-    field.list = [];
+    const mine = drop();
     if (!value) return false;
     try {
       if (/[\s\0]/.test(value) || value.length > 512) throw new Error("That does not look like a Claude API key. Paste the key alone, without spaces.");

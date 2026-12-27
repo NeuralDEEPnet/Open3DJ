@@ -128,6 +128,18 @@ test("a key check that the field has moved past is dropped", async () => {
   assert.equal(field.api, undefined, "a cleared field leaves no key in use");
 });
 
+test("a prompt on a key stops once the field holds another key, or none", async () => {
+  const field = llm.keyField((value: string) => ({ client: value, models: async () => [{ id: "m" }] }));
+  assert.equal(await field.check("key-one"), true);
+  const one = field.signal;
+  assert.equal(await field.check("key-two"), true);
+  assert.ok(one.aborted, "a new key stops a prompt on the old one");
+  const two = field.signal;
+  field.cancel();
+  assert.ok(two.aborted, "a dropped key stops its prompt");
+  assert.equal(field.api, undefined);
+});
+
 test("a refused key gets the playground's words, not the command line's", async () => {
   const { models } = llm.connect("test-key-not-real", async () => new Response('{"error":{"type":"authentication_error","message":"invalid x-api-key"}}', { status: 401 }));
   const refused = await models().catch((e: unknown) => e);
