@@ -1,6 +1,7 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
-// viewer runs unchanged and nothing leaves this computer.
+// viewer runs unchanged. Nothing leaves this computer until the visitor prompts Claude with
+// their own key; then the request, the script and the conversation go to api.anthropic.com.
 // The viewer's module starts as soon as this one first waits, so the stand-ins for its server
 // go in before that, and they hold api/ requests until the examples list is here.
 
@@ -326,6 +327,6 @@ code.addEventListener("keydown", (e) => {
 panel.addEventListener("keydown", (e) => e.stopPropagation());
 
 document.getElementById("tree-panel").prepend(panel);
-document.getElementById("status-link").title = "Everything runs in this tab";
+document.getElementById("status-link").title = "The CAD engine runs in this tab. Prompts you send with your key go to api.anthropic.com.";
 document.getElementById("project-name").textContent = "playground";
 open(name);

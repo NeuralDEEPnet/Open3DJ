@@ -124,7 +124,7 @@ footer{color:var(--dim);border-top:1px solid var(--line);margin-top:56px}
 <p class="lead">Open-source CAD that AI agents and people use to design precise, checked parts and assemblies, on your own computer.</p>
 <a class="button" href="play/">Try it in your browser</a>
 <a class="button second" href="${repo}">Get it on GitHub</a>
-<p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer; your scripts are not uploaded. The first visit loads about 22 MB.</p>
+<p class="hint">No install and no account. Change a dimension, watch the model rebuild, download STEP, STL or 3MF. The CAD kernel runs on your computer, and your scripts stay there unless you ask Claude to design with your own API key. The first visit loads about 22 MB.</p>
 <a href="play/"><img class="shot" src="img/viewer.png" alt="The Open3DJ viewer showing the enclosure example. Open the playground."></a>
 </header>
 <main>
