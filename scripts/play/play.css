@@ -8,6 +8,8 @@
 #play #play-ask { height: 74px; font: inherit; white-space: pre-wrap; }
 #play #play-model, #play #play-key { width: 100%; }
 #play #play-reply { white-space: pre-wrap; }
+#play #play-cli { width: 100%; padding: 7px 8px; font: 12px ui-monospace, Consolas, monospace; color: var(--text); background: var(--panel-2); border: 1px solid var(--accent); border-radius: 6px; }
+#play #play-cli-out { margin: 0; font: 11px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
 #play .row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 #play .bad { color: #e5534b; }
 #play a { color: var(--accent); }

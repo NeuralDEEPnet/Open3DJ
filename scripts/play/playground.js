@@ -1,6 +1,7 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
 // viewer runs unchanged and nothing leaves this computer.
+import { command } from "./cli.js";
 import { connect, designTurn } from "./m/scripts/play/llm.js";
 
 const realFetch = window.fetch.bind(window);
@@ -93,6 +94,42 @@ const code = el("textarea", { id: "play-code", spellcheck: false, ariaLabel: "Op
 const runButton = el("button", { type: "button", id: "play-run", textContent: "Run script (Ctrl+Enter)" });
 const status = el("p", { id: "play-status", role: "status" });
 const downloads = el("div", { className: "row" });
+// ---- the command line: new shapes without an AI -----------------------------------------
+
+const cli = el("input", { type: "text", id: "play-cli", spellcheck: false, autocomplete: "off", placeholder: "box 40 20 5", ariaLabel: "Command line" });
+const answer = el("pre", { id: "play-cli-out", role: "status" });
+const typed = [];
+let at = 0;
+
+async function enter() {
+  const line = cli.value.trim();
+  if (!line) return;
+  typed.push(line);
+  at = typed.length;
+  const before = code.value;
+  const next = command(line, before);
+  if (!next.script) return void (answer.textContent = next.message);
+  cli.value = "";
+  answer.textContent = `> ${line}`;
+  code.value = next.script;
+  const result = await runEdited();
+  // A change the kernel refuses (a fillet too big, say) is taken back, so the next one works.
+  if (!result.ok && code.value === next.script) {
+    answer.textContent = `> ${line}\n${result.error.message}`;
+    cli.value = line;
+    code.value = before;
+    await runEdited();
+  }
+}
+
+cli.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") return void enter();
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  e.preventDefault();
+  at = Math.max(0, Math.min(typed.length, at + (e.key === "ArrowUp" ? -1 : 1)));
+  cli.value = typed[at] ?? "";
+});
+
 // ---- prompting with the visitor's own key -----------------------------------------------
 
 const ask_ = el("textarea", { id: "play-ask", ariaLabel: "Describe what to build", placeholder: "A wall hook for a 30 mm rail, two M4 screw holes..." });
@@ -176,6 +213,8 @@ const panel = el(
   "details",
   { id: "play", open: true },
   el("summary", { textContent: "Playground" }),
+  el("label", {}, "Command line (type help, then Enter)", cli),
+  answer,
   prompting,
   el("label", {}, "Example", picker),
   sliders,

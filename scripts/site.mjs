@@ -43,6 +43,7 @@ const put = (from, to) => {
 for (const [to, { file }] of viewerAssets()) put(file, to);
 put(join(root, "scripts", "play", "playground.js"), "playground.js");
 put(join(root, "scripts", "play", "play.css"), "play.css");
+put(join(root, "scripts", "play", "cli.js"), "cli.js");
 put(join(root, "docs", "DSL.md"), "dsl.md");
 for (const { name } of examples) put(join(root, "examples", name, `${name}.o3j.js`), `examples/${name}.o3j.js`);
 writeFileSync(join(play, "examples.json"), JSON.stringify(examples.map((e) => e.name)));
