@@ -136,7 +136,11 @@ let checked = ""; // the key the last check was for
 let checking = Promise.resolve(); // the last check; it never rejects
 let abort;
 const history_ = [];
-const docs = async () => (await realFetch("dsl.md")).text();
+// The DSL reference, loaded ahead: Copy for another AI can then write the clipboard within
+// the click itself, as some browsers require, and every prompt reuses it.
+let dslText;
+const dsl = realFetch("dsl.md").then((r) => (r.ok ? r.text() : Promise.reject(new Error(`dsl.md answered HTTP ${r.status}`))));
+dsl.then((t) => (dslText = t), () => {});
 /** Move focus to `to` when it sits on `from`, a button about to be disabled, or was lost with it. */
 const moveFocus = (from, to) => {
   if (document.activeElement === from || document.activeElement === document.body) to.focus();
@@ -187,7 +191,7 @@ send.addEventListener("click", async () => {
     const end = await m.designTurn({
       client: api.client,
       model,
-      docs: await docs(),
+      docs: await dsl,
       history: history_,
       request: ask_.value.trim(),
       script: code.value,
@@ -215,10 +219,15 @@ fresh.addEventListener("click", () => {
   history_.length = 0;
   reply.textContent = "New conversation: Claude no longer sees the earlier prompts. The script in the editor stays.";
 });
-copy.addEventListener("click", async () => {
+copy.addEventListener("click", () => {
+  if (dslText === undefined) return void (reply.textContent = "The DSL reference has not loaded yet. Try again in a moment, or reload the page.");
   const want = ask_.value.trim() || "(describe your part here)";
-  await navigator.clipboard.writeText(`Write one Open3DJ script for this request: ${want}\nReturn only the script. Units are mm, Z is up.\n\n${await docs()}`);
-  reply.textContent = "Copied. Paste it into any AI chat, then paste the script it returns into Edit the script.";
+  const text = `Write one Open3DJ script for this request: ${want}\nReturn only the script. Units are mm, Z is up.\n\n${dslText}`;
+  const written = navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error("this page has no clipboard access"));
+  written.then(
+    () => (reply.textContent = "Copied. Paste it into any AI chat, then paste the script it returns into Edit the script."),
+    (e) => (reply.textContent = `Copying failed (${String(e?.message || "the browser refused").replace(/\.$/, "")}). Allow clipboard access for this page, then try again.`),
+  );
 });
 
 const panel = el(
