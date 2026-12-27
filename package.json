@@ -13,6 +13,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "build": "node scripts/site.mjs",
     "check": "node scripts/check.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node scripts/test.ts",

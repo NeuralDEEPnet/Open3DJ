@@ -1,0 +1,25 @@
+/* The playground panel above the assembly tree, in the viewer's own theme colours. */
+#play { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+#play > summary { font-weight: 600; cursor: pointer; }
+#play label { display: flex; flex-direction: column; gap: 3px; margin: 8px 0; }
+#play label span { display: flex; justify-content: space-between; }
+#play input[type="range"] { width: 100%; }
+#play textarea { width: 100%; height: 260px; margin: 6px 0; padding: 8px; resize: vertical; font: 11px/1.5 ui-monospace, Consolas, monospace; white-space: pre; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; }
+#play #play-ask { height: 74px; font: inherit; white-space: pre-wrap; }
+#play #play-model, #play #play-key { width: 100%; }
+#play #play-reply { white-space: pre-wrap; }
+#play #play-provider, #play #play-url, #play #play-model { width: 100%; padding: 5px 8px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line, #334); border-radius: 6px; }
+#play #play-cli { width: 100%; padding: 7px 8px; font: 12px ui-monospace, Consolas, monospace; color: var(--text); background: var(--panel-2); border: 1px solid var(--accent); border-radius: 6px; }
+#play #play-cli-out { margin: 0; font: 11px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+#play .row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+#play .bad { color: #e5534b; }
+#play a { color: var(--accent); }
+/* No server here: nothing to share with agents, no login link, no cached drawing. */
+#share, .another-browser, [data-action="drawing"], #status-link, #overlay-kind option[value="continuity"] { display: none; }
+#help h3:last-of-type, #help h3:last-of-type + p { display: none; }
+/* Narrow screens: the page scrolls, so give each panel its full height under the view. */
+@media (max-width: 900px) {
+  body { grid-template-rows: auto max-content auto; }
+  .layout { grid-template-rows: 55vh max-content max-content; }
+  #tree-panel, #side-panel { overflow: visible; }
+}
