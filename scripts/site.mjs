@@ -64,9 +64,18 @@ writeFileSync(join(play, "LICENSES.txt"), licences.join(`\n\n${"-".repeat(72)}\n
 
 // The viewer's own page, with the playground loaded in front of the viewer.
 const mainTag = '<script type="module" src="app/main.js"></script>';
-const viewer = viewerPage("playground").html;
-if (!viewer.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
-writeFileSync(join(play, "index.html"), viewer.replace("<head>", `<head>\n<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data: https://api.anthropic.com">`).replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
+const page = viewerPage("playground");
+if (!page.html.includes(mainTag)) throw new Error("the viewer page changed: app/main.js tag not found");
+// The policy open3dj view sends, for a meta tag: plus the engine's worker and WebAssembly and
+// the Claude API. frame-ancestors only works as a response header, so the host must send it.
+const policy = page.csp
+  .split("; ")
+  .filter((d) => !d.startsWith("frame-ancestors"))
+  .map((d) => (d.startsWith("script-src") ? `${d} 'wasm-unsafe-eval'` : d.startsWith("connect-src") ? `${d} blob: data: https://api.anthropic.com` : d))
+  .concat("worker-src 'self'", "object-src 'none'")
+  .join("; ");
+const head = `<head>\n<meta http-equiv="Content-Security-Policy" content="${policy}">`;
+writeFileSync(join(play, "index.html"), page.html.replace("<head>", () => head).replace(mainTag, `<link rel="stylesheet" href="play.css">\n<script type="module" src="playground.js"></script>\n${mainTag}`));
 
 // ---- the project page -------------------------------------------------------------------
 

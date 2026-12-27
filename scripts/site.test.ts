@@ -36,6 +36,17 @@ test("the site build writes the page and a playground that loads only files it h
         assert.ok(existsSync(join(play, "m", dirname(file), spec)), `${file}: ${spec} is missing`);
       }
     }
+
+    // The page holds the visitor's key, so it gets the viewer's policy, in front of every script.
+    const index = readFileSync(join(play, "index.html"), "utf8");
+    const policy = (/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/.exec(index)?.[1] ?? "").split("; ");
+    const map = /<script type="importmap">([^<]*)<\/script>/.exec(index)?.[1] ?? "";
+    const hash = createHash("sha256").update(map).digest("base64");
+    for (const d of ["default-src 'none'", `script-src 'self' 'sha256-${hash}' 'wasm-unsafe-eval'`, "worker-src 'self'", "connect-src 'self' blob: data: https://api.anthropic.com", "base-uri 'none'", "form-action 'none'", "object-src 'none'"]) {
+      assert.ok(policy.includes(d), `the playground's policy lacks ${d}`);
+    }
+    assert.ok(!policy.some((d) => d.startsWith("frame-ancestors")), "a meta tag cannot carry frame-ancestors");
+    assert.ok(index.indexOf("Content-Security-Policy") < index.indexOf("<script"), "the policy comes before the first script");
   } finally {
     rmSync(out, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
