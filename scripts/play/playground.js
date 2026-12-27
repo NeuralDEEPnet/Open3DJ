@@ -141,8 +141,12 @@ const history_ = [];
 // The DSL reference, loaded ahead: Copy for another AI can then write the clipboard within
 // the click itself, as some browsers require, and every prompt reuses it.
 let dslText;
+let dslError;
 const dsl = realFetch("dsl.md").then((r) => (r.ok ? r.text() : Promise.reject(new Error(`dsl.md answered HTTP ${r.status}`))));
-dsl.then((t) => (dslText = t), () => {});
+dsl.then(
+  (t) => (dslText = t),
+  (e) => (dslError = e),
+);
 /** Move focus to `to` when it sits on `from`, a button about to be disabled, or was lost with it. */
 const moveFocus = (from, to) => {
   if (document.activeElement === from || document.activeElement === document.body) to.focus();
@@ -241,7 +245,7 @@ send.addEventListener("click", async () => {
     });
     // A declined reply is dropped, as it is from the conversation.
     if (end.reason === "refusal") reply.textContent = end.message;
-    else if (end.message) reply.append(` ${end.message}`);
+    else if (end.message) reply.append(reply.textContent ? ` ${end.message}` : end.message);
   } catch (e) {
     reply.textContent = !signal.aborted ? m.explain(e, api.client) : keySignal.aborted ? "Stopped: the key in the field changed." : "Stopped.";
   } finally {
@@ -262,7 +266,8 @@ fresh.addEventListener("click", () => {
   reply.textContent = "New conversation: Claude no longer sees the earlier prompts. The script in the editor stays.";
 });
 copy.addEventListener("click", () => {
-  if (dslText === undefined) return void (reply.textContent = "The DSL reference has not loaded yet. Try again in a moment, or reload the page.");
+  if (dslError) return void (reply.textContent = `The DSL reference did not load (${dslError.message}). Reload the page to try again.`);
+  if (dslText === undefined) return void (reply.textContent = "The DSL reference has not loaded yet. Try again in a moment.");
   const want = ask_.value.trim() || "(describe your part here)";
   const text = `Write one Open3DJ script for this request: ${want}\nReturn only the script. Units are mm, Z is up.\n\n${dslText}`;
   const written = navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error("this page has no clipboard access"));

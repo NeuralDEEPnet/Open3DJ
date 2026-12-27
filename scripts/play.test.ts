@@ -198,6 +198,14 @@ test("a refused key gets the playground's words, not the command line's", async 
   assert.doesNotMatch(llm.explain(refused), /ANTHROPIC_API_KEY|open3dj view/);
 });
 
+test("a reply that ends with only a build says so, and the call is answered", async () => {
+  const history: any[] = [];
+  const { end } = await turn([reply([call("toolu_e1", '{"script":"one"}')], "end_turn")], history);
+  assert.equal(end.reason, "done");
+  assert.match(end.message, /before its build could run/);
+  assert.deepEqual(unanswered(history), []);
+});
+
 test("a refused prompt leaves the conversation as it was", async () => {
   const before = [{ role: "user", content: "a box" }, { role: "assistant", content: [{ type: "text", text: "Done." }] }];
   const history = structuredClone(before);

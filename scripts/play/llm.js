@@ -136,7 +136,8 @@ export async function designTurn({ client, model, docs, history, request, script
       case "end_turn":
       case "stop_sequence":
         close(uses, "not run: the reply ended without waiting for tool results.");
-        return keep({ reason: "done" });
+        // Without this the visitor would see nothing at all for a reply that was only a build.
+        return keep(uses.length > 0 ? { reason: "done", message: "The reply ended before its build could run. Send another prompt to go on." } : { reason: "done" });
       default:
         close(uses, "not run: the reply ended in a way the playground does not know.");
         return keep({ reason: "error", message: "The reply ended in a way the playground does not know." });
