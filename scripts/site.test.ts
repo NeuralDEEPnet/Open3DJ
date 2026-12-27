@@ -24,7 +24,8 @@ test("the site build writes the page and a playground that loads only files it h
     // resolve inside the folder (a browser worker has no import map).
     const play = join(out, "play");
     for (const e of examples) assert.ok(existsSync(join(play, "examples", `${e.name}.o3j.js`)), `missing ${e.name}`);
-    for (const file of ["index.html", "playground.js", "play.css", "app/main.js", "vendor/three.module.js", "LICENSES.txt"]) assert.ok(existsSync(join(play, file)), file);
+    // m/scripts/play/llm.js is the path playground.js imports on first use.
+    for (const file of ["index.html", "playground.js", "play.css", "m/scripts/play/llm.js", "app/main.js", "vendor/three.module.js", "LICENSES.txt"]) assert.ok(existsSync(join(play, file)), file);
     const modules = readdirSync(join(play, "m"), { recursive: true, encoding: "utf8" });
     assert.ok(modules.some((f) => f.endsWith("occt-wasm.wasm")) && modules.some((f) => f.endsWith("emscripten-module.wasm")));
     // Vendor code is skipped: minified files hold import-like text inside strings.

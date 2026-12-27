@@ -1,12 +1,16 @@
 // The browser playground. It loads before the viewer and stands in for the `open3dj view`
 // server: the viewer's api/ requests are answered by the engine in a web worker, so the
 // viewer runs unchanged and nothing leaves this computer.
-import { connect, designTurn } from "./m/scripts/play/llm.js";
+// The viewer's module starts as soon as this one first waits, so the stand-ins for its server
+// go in before that, and they hold api/ requests until the examples list is here.
 
 const realFetch = window.fetch.bind(window);
-const examples = await (await realFetch("examples.json")).json();
-const wanted = new URLSearchParams(location.search).get("example");
-let name = examples.includes(wanted) ? wanted : "enclosure";
+let name = "enclosure";
+let examplesLoaded;
+const loading = new Promise((resolve) => (examplesLoaded = resolve));
+// Prompting is loaded on first use, so a failure there cannot stop the viewer.
+let llm;
+const loadLlm = () => (llm ??= import("./m/scripts/play/llm.js").catch((e) => ((llm = undefined), Promise.reject(e))));
 let script = "";
 let params = {};
 let model = null; // the last good run: {model, bytes}
@@ -66,6 +70,7 @@ const json = (value) => new Response(JSON.stringify(value), { headers: { "Conten
 window.fetch = async (input, init) => {
   const url = String(input);
   if (!url.startsWith("api/")) return realFetch(input, init);
+  await loading;
   if (url === "api/model") {
     if (!model) return json({ project: name, rev: null, head: null, run });
     return json({ ...model.model, run, glb: `api/rev/${model.model.rev}/model.glb`, drawing: "" });
@@ -78,6 +83,15 @@ window.fetch = async (input, init) => {
   if (url === "api/selection") return json({ items: [] });
   return new Response("not available in the browser playground", { status: 404 });
 };
+
+let examples;
+try {
+  examples = await (await realFetch("examples.json")).json();
+  const wanted = new URLSearchParams(location.search).get("example");
+  if (examples.includes(wanted)) name = wanted;
+} finally {
+  examplesLoaded();
+}
 
 // ---- panel -------------------------------------------------------------------------------
 
@@ -124,7 +138,7 @@ key.addEventListener("change", async () => {
   models.disabled = true;
   if (!key.value.trim()) return;
   try {
-    const next = connect(key.value.trim());
+    const next = (await loadLlm()).connect(key.value.trim());
     listed = await next.models();
     models.replaceChildren(...listed.map((m) => el("option", { value: m.id, textContent: m.display_name })));
     models.disabled = false;
@@ -143,7 +157,7 @@ send.addEventListener("click", async () => {
   stop.disabled = false;
   reply.textContent = "";
   try {
-    const end = await designTurn({
+    const end = await (await loadLlm()).designTurn({
       client: api.client,
       model: listed.find((m) => m.id === models.value),
       docs: await docs(),

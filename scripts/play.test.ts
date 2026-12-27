@@ -1,10 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ROOT } from "./lib.ts";
 
 const llm = (await import(pathToFileURL(join(ROOT, "scripts", "play", "llm.js")).href)) as any;
+
+// A property of the module's text: the viewer's module starts as soon as playground.js first
+// waits, so its stand-ins must be in place before any await (the headless check is by hand).
+test("the playground answers the viewer before it waits for anything", () => {
+  const source = readFileSync(join(ROOT, "scripts", "play", "playground.js"), "utf8");
+  const firstAwait = source.search(/\bawait\b/);
+  for (const standIn of ["window.EventSource =", "window.fetch ="]) assert.ok(source.indexOf(standIn) >= 0 && source.indexOf(standIn) < firstAwait, `${standIn} comes after the first await`);
+  assert.doesNotMatch(source, /^import\b/m, "llm.js is loaded on first use, so a failure there cannot stop the viewer");
+});
 
 const sse = (events: unknown[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 const reply = (block: any, delta: unknown, stop_reason: string) =>
