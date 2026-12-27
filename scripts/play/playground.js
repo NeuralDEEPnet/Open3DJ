@@ -134,6 +134,7 @@ const prompting = el(
 let keys; // llm.js keyField: only the key now in the field is ever used
 let checked = ""; // the key the last check was for, or null once it was dropped
 let checking = Promise.resolve(); // the last check; it never rejects
+let keyFailed = false; // the last check ended with an error, so Build it checks again
 let abort;
 let running = false; // a prompt is running
 const history_ = [];
@@ -150,10 +151,14 @@ const moveFocus = (from, to) => {
 /** The field no longer holds the checked key: stop a prompt that runs on it, forget its models. */
 function forgetKey() {
   checked = null;
+  keyFailed = false;
   keys?.cancel();
   models.replaceChildren();
   models.disabled = true;
-  if (!running) reply.textContent = "";
+  if (!running) {
+    reply.textContent = "";
+    stop.disabled = true;
+  }
 }
 
 function checkKey() {
@@ -161,6 +166,11 @@ function checkKey() {
   const value = key.value.trim();
   if (!value) return void (checking = Promise.resolve());
   checked = value;
+  // Stop cancels a check that hangs.
+  if (!running) {
+    reply.textContent = "Checking the key...";
+    stop.disabled = false;
+  }
   checking = (async () => {
     let m;
     try {
@@ -173,7 +183,11 @@ function checkKey() {
       models.disabled = false;
       if (!running) reply.textContent = "Key accepted. Pick a model and describe your part.";
     } catch (e) {
-      if (checked === value && !running) reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
+      if (checked !== value) return;
+      keyFailed = true;
+      if (!running) reply.textContent = m ? m.explain(e) : `Prompting did not load: ${e.message}`;
+    } finally {
+      if (checked === value && !running) stop.disabled = true;
     }
   })();
 }
@@ -186,8 +200,9 @@ key.addEventListener("change", checkKey);
 send.addEventListener("click", async () => {
   if (!ask_.value.trim()) return void (reply.textContent = "Describe the part first.");
   send.disabled = true;
-  // A key pasted just now may still be being checked: this click waits for it.
-  if (key.value.trim() !== checked) checkKey();
+  // A key pasted just now may still be being checked: this click waits for it. A key whose
+  // check failed is checked again, and the check says why when it fails once more.
+  if (key.value.trim() !== checked || keyFailed) checkKey();
   await checking;
   const api = keys?.api;
   const keySignal = keys?.signal; // aborts when the field stops holding this key
@@ -197,6 +212,7 @@ send.addEventListener("click", async () => {
     moveFocus(send, send);
     if (!key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
     else if (api) reply.textContent = "Pick a model first.";
+    else if (!reply.textContent) reply.textContent = "The key changed while it was checked. Press Build it again.";
     return;
   }
   const m = await loadLlm();
@@ -235,7 +251,12 @@ send.addEventListener("click", async () => {
     moveFocus(stop, send);
   }
 });
-stop.addEventListener("click", () => abort?.abort());
+stop.addEventListener("click", () => {
+  if (running) return void abort.abort();
+  // No prompt runs, so Stop cancels the key check that is still waiting for the model list.
+  forgetKey();
+  reply.textContent = "Key check stopped. Press Build it to check the key again.";
+});
 fresh.addEventListener("click", () => {
   history_.length = 0;
   reply.textContent = "New conversation: Claude no longer sees the earlier prompts. The script in the editor stays.";

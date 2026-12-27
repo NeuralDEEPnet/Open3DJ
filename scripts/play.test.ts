@@ -140,6 +140,17 @@ test("a prompt on a key stops once the field holds another key, or none", async 
   assert.equal(field.api, undefined);
 });
 
+test("a key check that waits for the model list can be cancelled", { timeout: 2000 }, async () => {
+  let request: AbortSignal | undefined;
+  const hangs = (o?: { signal?: AbortSignal }) => new Promise((_resolve, reject) => ((request = o?.signal), request?.addEventListener("abort", () => reject(request!.reason))));
+  const field = llm.keyField((value: string) => ({ client: value, models: hangs }));
+  const pending = field.check("key-one");
+  field.cancel();
+  assert.equal(await pending, false);
+  assert.ok(request?.aborted, "the model list request is aborted, not left to hang");
+  assert.equal(field.api, undefined);
+});
+
 test("a refused key gets the playground's words, not the command line's", async () => {
   const { models } = llm.connect("test-key-not-real", async () => new Response('{"error":{"type":"authentication_error","message":"invalid x-api-key"}}', { status: 401 }));
   const refused = await models().catch((e: unknown) => e);

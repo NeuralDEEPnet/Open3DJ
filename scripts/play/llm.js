@@ -33,7 +33,7 @@ export function connect(apiKey, fetchImpl = (...a) => fetch(...a)) {
     apiKey,
     fetch: (url, init) => fetchImpl(url, { ...init, headers: { ...init.headers, "anthropic-dangerous-direct-browser-access": "true" } }),
   });
-  return { client, models: () => listModels(client) };
+  return { client, models: (options) => listModels(client, options) };
 }
 
 /**
@@ -59,7 +59,8 @@ export function keyField(open = connect) {
     try {
       if (/[\s\0]/.test(value) || value.length > 512) throw new Error("That does not look like a Claude API key. Paste the key alone, without spaces.");
       const api = open(value);
-      const list = await api.models();
+      // cancel() or the next check aborts this request too.
+      const list = await api.models({ signal: field.signal });
       if (mine !== latest) return false;
       Object.assign(field, { api, list });
       return true;
