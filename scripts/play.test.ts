@@ -198,6 +198,18 @@ test("a refused key gets the playground's words, not the command line's", async 
   assert.doesNotMatch(llm.explain(refused), /ANTHROPIC_API_KEY|open3dj view/);
 });
 
+// A property of the module's text, like the first test: a check that began during a prompt
+// leaves Stop off when the prompt ends, so Build it must turn Stop on before it waits.
+test("Build it keeps Stop usable while it waits for a model check", () => {
+  const page = readFileSync(join(ROOT, "scripts", "play", "playground.js"), "utf8");
+  const handler = page.slice(page.indexOf('send.addEventListener("click"'));
+  const wait = handler.indexOf("await checking;");
+  assert.ok(wait > 0, "Build it waits for the check");
+  assert.ok(handler.lastIndexOf("stop.disabled = false;", wait) >= 0, "Stop is turned on before Build it waits for a check");
+  const gaveUp = handler.slice(wait, handler.indexOf("return;", wait));
+  assert.match(gaveUp, /stop\.disabled = true;/, "Stop is turned off again when Build it does not go ahead");
+});
+
 test("a key refused while none was entered asks for one, on both the check and the prompt", () => {
   const refused = Object.assign(new Error("401: no key"), { status: 401 });
   assert.match(llm.explain(refused, undefined, { keyless: true }), /^This server asks for an API key/);

@@ -368,6 +368,15 @@ send.addEventListener("click", async () => {
   // A choice made just now may still be being checked: this click waits for it. A choice whose
   // check failed is checked again, and the check says why when it fails once more.
   if (choiceNow() !== checked || keyFailed) checkKey();
+  // A check that began while the last prompt ran may still be waiting: say so, as a new one does.
+  else if (!keys?.api) reply.textContent = "Connecting...";
+  // While this click waits for a check, Stop cancels it. A check that began during a prompt
+  // leaves Stop off once that prompt ends, so without this a hung model list locked both buttons.
+  const waits = checked === choiceNow() && !keys?.api;
+  if (waits) {
+    stop.disabled = false;
+    moveFocus(send, stop);
+  }
   await checking;
   const api = keys?.api;
   const list = keys?.list ?? [];
@@ -375,7 +384,8 @@ send.addEventListener("click", async () => {
   const modelName = models.value.trim();
   if (!api || !modelName) {
     send.disabled = false;
-    moveFocus(send, send);
+    stop.disabled = true;
+    moveFocus(waits ? stop : send, send);
     if (isClaude() && !key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
     else if (api) reply.textContent = "Type or pick a model name.";
     else if (!reply.textContent) reply.textContent = "The model choice changed while it was checked. Press Build it again.";
