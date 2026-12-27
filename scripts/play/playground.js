@@ -112,7 +112,7 @@ const downloads = el("div", { className: "row" });
 
 const ask_ = el("textarea", { id: "play-ask", ariaLabel: "Describe what to build", placeholder: "A wall hook for a 30 mm rail, two M4 screw holes..." });
 const key = el("input", { type: "password", id: "play-key", autocomplete: "off", placeholder: "sk-ant-..." });
-const models = el("select", { id: "play-model", ariaLabel: "Model", disabled: true });
+const models = el("select", { id: "play-model", disabled: true });
 const send = el("button", { type: "button", textContent: "Build it" });
 const stop = el("button", { type: "button", textContent: "Stop", disabled: true });
 const fresh = el("button", { type: "button", textContent: "New conversation" });
@@ -122,9 +122,10 @@ const prompting = el(
   "div",
   { id: "play-prompt" },
   el("label", {}, "Describe what to build", ask_),
-  el("div", { className: "row" }, send, stop, fresh, copy),
+  // The key and the model come before Build it, in the order a visitor fills them in.
   el("label", {}, "Your Claude API key", key),
-  models,
+  el("label", {}, "Model", models),
+  el("div", { className: "row" }, send, stop, fresh, copy),
   // 6 is MAX_ROUNDS in llm.js (scripts/play.test.ts checks that they match).
   el("p", { className: "muted", textContent: "Your request, the script and the conversation go from this tab to api.anthropic.com, billed to your key: one click can make up to 6 requests. The key is not saved and never reaches our servers." }),
   reply,
@@ -136,6 +137,10 @@ let checking = Promise.resolve(); // the last check; it never rejects
 let abort;
 const history_ = [];
 const docs = async () => (await realFetch("dsl.md")).text();
+/** Move focus to `to` when it sits on `from`, a button about to be disabled, or was lost with it. */
+const moveFocus = (from, to) => {
+  if (document.activeElement === from || document.activeElement === document.body) to.focus();
+};
 
 function checkKey() {
   const value = (checked = key.value.trim());
@@ -167,7 +172,8 @@ send.addEventListener("click", async () => {
   const model = keys?.list.find((m) => m.id === models.value);
   if (!api || !model) {
     send.disabled = false;
-    if (!key.value.trim()) reply.textContent = "Add your Claude API key below, or use Copy for another AI.";
+    moveFocus(send, send);
+    if (!key.value.trim()) reply.textContent = "Add your Claude API key above, or use Copy for another AI.";
     else if (api) reply.textContent = "Pick a model first.";
     return;
   }
@@ -175,6 +181,7 @@ send.addEventListener("click", async () => {
   abort = new AbortController();
   fresh.disabled = true;
   stop.disabled = false;
+  moveFocus(send, stop);
   reply.textContent = "";
   try {
     const end = await m.designTurn({
@@ -185,7 +192,8 @@ send.addEventListener("click", async () => {
       request: ask_.value.trim(),
       script: code.value,
       signal: abort.signal,
-      say: (text) => (reply.textContent += text),
+      // Appended, so the log region announces only the new words, not the whole reply again.
+      say: (text) => reply.append(text),
       build: (source) => {
         code.value = source;
         return runEdited();
@@ -193,12 +201,13 @@ send.addEventListener("click", async () => {
     });
     // A declined reply is dropped, as it is from the conversation.
     if (end.reason === "refusal") reply.textContent = end.message;
-    else if (end.message) reply.textContent += ` ${end.message}`;
+    else if (end.message) reply.append(` ${end.message}`);
   } catch (e) {
     reply.textContent = abort.signal.aborted ? "Stopped." : m.explain(e, api.client);
   } finally {
     send.disabled = fresh.disabled = false;
     stop.disabled = true;
+    moveFocus(stop, send);
   }
 });
 stop.addEventListener("click", () => abort?.abort());
