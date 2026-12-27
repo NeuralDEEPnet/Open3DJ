@@ -82,8 +82,10 @@ export function checkKey(key) {
 /** The model picked first: a mid-priced Sonnet when the key lists one, else the newest listed. */
 export const pickModel = (list) => list.find((m) => /sonnet/i.test(m.id)) ?? list[0];
 
-/** What the visitor reads for an error: a refused key gets the playground's words, not the CLI's. */
-export function explain(error, client) {
+/** What the visitor reads for an error: a refused key gets the playground's words, not the CLI's; keyless says none was entered. */
+export function explain(error, client, { keyless = false } = {}) {
+  // A server that wants a key refuses an empty one the same way as a wrong one.
+  if (error?.status === 401 && keyless) return "This server asks for an API key. Add yours above.";
   if (error?.status === 401) return "That key was refused (HTTP 401). Check that you pasted the whole key and that it is still active.";
   const text = String(error?.message ?? error);
   const shown = client ? client.redact(text) : text.replace(KEY_PATTERN, "[redacted key]");

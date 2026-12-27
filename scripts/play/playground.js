@@ -194,6 +194,7 @@ let keys; // llm.js keyField: only the model choice now in the form is ever used
 let checked = ""; // the choice the last check was for, or null once it was dropped
 let checking = Promise.resolve(); // the last check; it never rejects
 let keyFailed = false; // the last check ended with an error, so Build it checks again
+let checks = 0; // counts checks and forgets: a check whose number is no longer the latest is stale
 let abort;
 let running = false; // a prompt is running
 // Replaced, never emptied in place: a prompt stopped by a new choice keeps writing to its own copy.
@@ -240,6 +241,7 @@ function explain() {
 
 /** The form no longer holds the checked choice: stop a prompt that runs on it, forget its models. */
 function forgetKey() {
+  checks++;
   checked = null;
   keyFailed = false;
   keys?.cancel();
@@ -281,7 +283,11 @@ function checkKey() {
   forgetKey();
   const secret = key.value.trim();
   // Claude needs a key; a model on this computer, or some other servers, need none.
-  if (isClaude() && !secret) return void (checking = Promise.resolve());
+  if (isClaude() && !secret) {
+    if (!running) reply.textContent = "Add your Claude API key.";
+    return void (checking = Promise.resolve());
+  }
+  const mine = checks;
   let value = choiceNow();
   checked = value;
   // Stop cancels a check that hangs.
@@ -293,7 +299,7 @@ function checkKey() {
     let m;
     try {
       m = await loadLlm();
-      if (checked !== value) return; // the form moved on while prompting loaded
+      if (mine !== checks) return; // the form moved on while prompting loaded
       // A key that names its provider goes only there, whatever the list shows: the old
       // address's models and chat go, as when the visitor picks it.
       const named = PROVIDERS.findIndex(([label]) => label === m.providerFor(secret));
@@ -315,15 +321,12 @@ function checkKey() {
       } catch {}
       if (!running) reply.textContent = keys.list.length ? "Connected. Pick a model and describe your part." : "Connected. Type the model name.";
     } catch (e) {
-      if (checked !== value) return;
+      if (mine !== checks) return;
       keyFailed = true;
-      if (running) return;
-      if (!m) reply.textContent = `Prompting did not load: ${e.message}`;
-      // A server that wants a key refuses an empty one the same way as a wrong one.
-      else if (e?.status === 401 && !secret) reply.textContent = "This server asks for an API key. Add yours above.";
-      else reply.textContent = m.explain(e);
+      if (!running) reply.textContent = m ? m.explain(e, undefined, { keyless: !secret }) : `Prompting did not load: ${e.message}`;
     } finally {
-      if (checked === value && !running) stop.disabled = true;
+      // Only the latest check settles Stop: an older one for the same choice must not.
+      if (mine === checks && !running) stop.disabled = true;
     }
   })();
 }
@@ -335,7 +338,11 @@ for (const field of [key, address]) {
   });
 }
 key.addEventListener("change", checkKey);
-connectButton.addEventListener("click", checkKey);
+// Connect checks again only for a new choice, or after a failed check, as Build it does: a second
+// check of the same choice would restart the first, and cancel a prompt that runs on it.
+connectButton.addEventListener("click", () => {
+  if (choiceNow() !== checked || keyFailed) checkKey();
+});
 
 localButton.addEventListener("click", async () => {
   const before = choiceNow();
@@ -402,7 +409,7 @@ send.addEventListener("click", async () => {
     if (end.reason === "refusal") reply.textContent = end.message;
     else if (end.message) reply.append(reply.textContent ? ` ${end.message}` : end.message);
   } catch (e) {
-    reply.textContent = !signal.aborted ? m.explain(e, api) : keySignal.aborted ? "Stopped: the model choice changed." : "Stopped.";
+    reply.textContent = !signal.aborted ? m.explain(e, api, { keyless: !key.value.trim() }) : keySignal.aborted ? "Stopped: the model choice changed." : "Stopped.";
   } finally {
     running = false;
     send.disabled = fresh.disabled = false;

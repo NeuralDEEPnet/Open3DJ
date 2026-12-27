@@ -198,6 +198,14 @@ test("a refused key gets the playground's words, not the command line's", async 
   assert.doesNotMatch(llm.explain(refused), /ANTHROPIC_API_KEY|open3dj view/);
 });
 
+test("a key refused while none was entered asks for one, on both the check and the prompt", () => {
+  const refused = Object.assign(new Error("401: no key"), { status: 401 });
+  assert.match(llm.explain(refused, undefined, { keyless: true }), /^This server asks for an API key/);
+  assert.match(llm.explain(refused), /^That key was refused/);
+  const page = readFileSync(join(ROOT, "scripts", "play", "playground.js"), "utf8");
+  assert.equal((page.match(/explain\(e, [^)]*\{ keyless: /g) ?? []).length, 2, "the check and the prompt both say when no key was entered");
+});
+
 test("a reply that ends with only a build says so, and the call is answered", async () => {
   const history: any[] = [];
   const { end } = await turn([reply([call("toolu_e1", '{"script":"one"}')], "end_turn")], history);
