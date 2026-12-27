@@ -17,7 +17,7 @@ const space = createSpace({ base, pool, inventory, version: "0.0.0", origin: "ht
 after(async () => {
   space.close();
   await pool.close();
-  rmSync(base, { recursive: true, force: true });
+  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
 const A = "a".repeat(32);

@@ -58,7 +58,7 @@ export function createSpace(options: SpaceOptions): { fetch(request: Request): P
     workspaces.delete(key);
     w.handlers.shutdown();
     void w.mcp.close().catch(() => {});
-    rmSync(w.dir, { recursive: true, force: true });
+    rmSync(w.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
   const sweep = () => {
     for (const [key, w] of workspaces) if (w.active === 0 && now() - w.used > idleMs) drop(key, w);
